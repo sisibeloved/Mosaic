@@ -98,6 +98,8 @@ type EngineConfig struct {
 	// 返回正值时优先于 RunTimeout——设置页变更无须重建引擎即时生效（每次
 	// executeRun 拉起时读取，在途 run 不受影响——代次语义与取消一致）。
 	RunTimeoutFunc func() time.Duration
+	// SpeechWait 顺序发言前台等待；超时后同一尝试转后台补充发布。
+	SpeechWait time.Duration
 	// SpeakGateFunc 发言资格闸活读面（RFC-0012 附录 K，设置族 speak_gate_*）：
 	// nil = 缺省束（闸开，阈值 0.30 / 冷却 0.20）。变更无须重启，对下一波生效。
 	SpeakGateFunc func() SpeakGateSettings
@@ -126,11 +128,12 @@ func (e *Engine) speakGate() SpeakGateSettings {
 // 单条消息长度上限与发授期限为引擎常量，预算为引擎配置）。
 type chatGrantPolicy struct {
 	GrantExpiry time.Duration // floor.granted 过期期限（生成 fence 提示）
+	SpeechWait  time.Duration
 }
 
 func defaultChatPolicy() chatGrantPolicy {
 	// v1.38（负责人裁定）：token 成本只做统计，不入主线门控——单条上限随截断一并退役。
-	return chatGrantPolicy{GrantExpiry: 30 * time.Second}
+	return chatGrantPolicy{GrantExpiry: 30 * time.Second, SpeechWait: 180 * time.Second}
 }
 
 // 对话环检测已整体退役（v1.43 负责人裁定：双边辩论是目标场景——无病理实录
@@ -158,11 +161,17 @@ type Engine struct {
 	// 人类消息即取消——人在场就不需要 agent 暖场）。
 	proactiveTimers sync.Map
 	// seats 动态座位（二轮审校 #1：运行时启用的适配器要能加入当前引擎）。
-	seatsMu sync.RWMutex
-	seats   []AgentSeat
+	// commitMu 线性化座位/生命周期与正文追加；锁序 commitMu → seatsMu → runsMu。
+	commitMu sync.RWMutex
+	seatsMu  sync.RWMutex
+	seats    []AgentSeat
 	// runs 任务执行通道（M4-1）：在途 run 的取消句柄（Close/取消命令处置）。
 	runsMu   sync.Mutex
 	runsRuns map[string]*runState
+	// deferred 群聊让位后的原尝试；deferredSeats 防止同座位新波并发重提。
+	deferredMu    sync.Mutex
+	deferred      map[string]*deferredSpeech
+	deferredSeats map[string]string
 }
 
 // queueJob 房间串行队列作业：closureEventID 空 = 反应波；非空 = 收束评估
@@ -203,6 +212,8 @@ func NewEngine(cfg EngineConfig) *Engine {
 // SetSeats 运行时更新座位（宿主注册表启用状态变化后由装配方调用；快照语义——
 // 只影响之后的波，在途波沿用其开始时的座位集）。
 func (e *Engine) SetSeats(seats []AgentSeat) {
+	e.commitMu.Lock()
+	defer e.commitMu.Unlock()
 	e.seatsMu.Lock()
 	defer e.seatsMu.Unlock()
 	e.seats = append([]AgentSeat(nil), seats...)
@@ -218,6 +229,8 @@ func (e *Engine) seatsSnapshot() []AgentSeat {
 // 停掉全部反应窗口、拒绝新波。已提交事件构成可恢复状态。幂等。
 func (e *Engine) Close() {
 	e.stop()
+	e.commitMu.Lock()
+	defer e.commitMu.Unlock()
 	e.closeRuns() // M4-1：在途任务执行取消（防孤儿子进程）
 	e.reactionTimers.Range(func(_, t any) bool {
 		t.(*time.Timer).Stop()
@@ -244,6 +257,9 @@ func (e *Engine) Deliver(ctx context.Context, entry outbox.Entry) error {
 	}
 	switch {
 	case env.Type == protocol.EventRunRequested:
+		if deferred, _ := env.Metadata["speech_deferred"].(bool); deferred {
+			return nil // 让位事件只持久化已运行尝试，绝不作为新任务再次拉起
+		}
 		// M4-1 任务执行通道：run.requested → 独立执行（与波解耦）。
 		var p protocol.RunRequestedPayload
 		if json.Unmarshal(env.Payload, &p) == nil && p.RunID != "" {
@@ -255,6 +271,9 @@ func (e *Engine) Deliver(ctx context.Context, entry outbox.Entry) error {
 		if json.Unmarshal(env.Payload, &p) == nil {
 			e.CancelRun(p.RunID)
 		}
+		return nil
+	case env.Type == protocol.EventRoomPaused:
+		e.cancelDeferredSpeechForRoom(env.RoomID, "room_paused")
 		return nil
 	case env.Type == protocol.EventRoomStarted:
 		if err := e.redriveRoomClaims(env.RoomID); err != nil {
@@ -623,7 +642,7 @@ func (e *Engine) runReaction(ctx context.Context, roomID string, proactive bool)
 	// 刚发的最新消息，可自决不回）；互聊链长不设结构上界（v1.43：环检测整体退役，
 	// 双边辩论是目标场景）；"互相对答上一条"的滞后由逐发言人生成时语境刷新治本
 	// （见第 5 步）。
-	seats := e.roomSeats(history)
+	seats := e.availableSpeechSeats(roomID, e.roomSeats(history))
 	if len(seats) == 0 {
 		e.debug(roomID, "波跳过：无 agent 席位", "anchor", anchor.EventID)
 		e.waveSkip(roomID, "no_seats")
@@ -631,6 +650,9 @@ func (e *Engine) runReaction(ctx context.Context, roomID string, proactive bool)
 	}
 
 	policy := defaultChatPolicy()
+	if e.cfg.SpeechWait > 0 {
+		policy.SpeechWait = e.cfg.SpeechWait
+	}
 	epoch := countRounds(history) + 1
 	e.debug(roomID, "波开始", "round", roundID, "anchor", anchor.EventID, "epoch", epoch,
 		"seats", len(seats), "proactive", proactive)
@@ -992,6 +1014,7 @@ func (e *Engine) evaluateWave(ctx context.Context, roomID, roundID string, ancho
 				RoomID:        roomID,
 				ThreadID:      anchorThread,
 				Epoch:         roundID,
+				Purpose:       agent.PurposeRoomChat,
 				Context:       seatCtx,
 			})
 			if err != nil {
@@ -1171,12 +1194,52 @@ func (e *Engine) revealCandidate(ctx context.Context, roomID, roundID string, st
 		return revealAbort
 	}
 	tGen := time.Now()
-	draft, genOK := e.runGenerate(ctx, roomID, roundID, stimulus, sel, grantEnv, grantID, taskContext, policy)
-	timing.GenerateMs[sel.ParticipantID] = msSince(tGen)
-	if !genOK {
+	runCtx, cancel := context.WithCancel(ctx)
+	attempt := generationAttempt{
+		id:     e.cfg.NewID("run"),
+		budget: agent.PrepareTaskBudget(runCtx, agent.Task{Purpose: agent.PurposeRoomChat}, 0),
+	}
+	results := make(chan generationOutcome, 1)
+	go func() {
+		draft, ok := e.runGenerate(runCtx, roomID, roundID, stimulus, sel, grantEnv, grantID, taskContext, policy, attempt)
+		results <- generationOutcome{draft: draft, ok: ok}
+	}()
+	timer := time.NewTimer(policy.SpeechWait)
+	defer timer.Stop()
+	finish := func(outcome generationOutcome) revealOutcome {
+		cancel()
+		timing.GenerateMs[sel.ParticipantID] = msSince(tGen)
+		if !outcome.ok {
+			return revealRevoked
+		}
+		return e.publishMessage(ctx, roomID, roundID, stimulus, sel, grantEnv, grantID, outcome.draft, epoch, deferredPublishOptions{
+			attemptID: attempt.id, hardDeadline: attempt.budget.Deadline,
+			profile: e.profileOf(sel.ParticipantID), participantID: sel.ParticipantID,
+		})
+	}
+	select {
+	case outcome := <-results:
+		return finish(outcome)
+	case <-timer.C:
+		select {
+		case outcome := <-results:
+			return finish(outcome)
+		default:
+		}
+		speech := &deferredSpeech{
+			roomID: roomID, roundID: roundID, attemptID: attempt.id, stimulus: stimulus, sel: sel,
+			grantEnv: grantEnv, grantID: grantID, epoch: epoch, profile: e.profileOf(sel.ParticipantID),
+			budget: attempt.budget, policy: policy, results: results, cancel: cancel,
+		}
+		if err := e.registerDeferredSpeech(ctx, speech); err != nil {
+			cancel()
+			e.warn(roomID, "发言让位登记失败", "round", roundID, "grant", grantID, "err", err)
+			return revealAbort
+		}
+		timing.GenerateMs[sel.ParticipantID] = msSince(tGen)
+		go e.waitDeferredSpeech(speech)
 		return revealRevoked
 	}
-	return e.publishMessage(ctx, roomID, roundID, stimulus, sel, grantEnv, grantID, draft, epoch)
 }
 
 // issueGrant 发授：floor.granted，causation=该意愿 intent.recorded；水位取当下。
@@ -1212,11 +1275,16 @@ func (e *Engine) issueGrant(ctx context.Context, roomID, roundID string, sel att
 // 同口径）→ 携结果重发一次生成；二段仍查询则按生成失败处理（环护栏）。
 func (e *Engine) runGenerate(ctx context.Context, roomID, roundID string, stimulus protocol.Envelope,
 	sel attention.Selection, grantEnv protocol.Envelope, grantID string,
-	taskContext agent.Context, policy chatGrantPolicy) (agent.Result, bool) {
+	taskContext agent.Context, policy chatGrantPolicy, attempts ...generationAttempt) (agent.Result, bool) {
 
 	generateThread := ""
 	if stimulus.ThreadID != nil {
 		generateThread = *stimulus.ThreadID
+	}
+	attemptID := e.cfg.NewID("run")
+	budget := agent.PrepareTaskBudget(ctx, agent.Task{Purpose: agent.PurposeRoomChat}, 0)
+	if len(attempts) > 0 {
+		attemptID, budget = attempts[0].id, attempts[0].budget
 	}
 	mkTask := func(context agent.Context) agent.Task {
 		return agent.Task{
@@ -1226,6 +1294,10 @@ func (e *Engine) runGenerate(ctx context.Context, roomID, roundID string, stimul
 			RoomID:        roomID,
 			ThreadID:      generateThread,
 			Epoch:         roundID,
+			Purpose:       agent.PurposeRoomChat,
+			AttemptID:     attemptID,
+			Deadline:      budget.Deadline,
+			BudgetSource:  budget.BudgetSource,
 			Grant: &agent.Grant{
 				GrantID:    grantID,
 				Rank:       sel.Rank,
@@ -1283,14 +1355,20 @@ func (e *Engine) runGenerate(ctx context.Context, roomID, roundID string, stimul
 
 // publishMessage 正文发布：暂停/迟到围栏 + CAS 良性重试（四轮复审 #12）。
 func (e *Engine) publishMessage(ctx context.Context, roomID, roundID string, stimulus protocol.Envelope,
-	sel attention.Selection, grantEnv protocol.Envelope, grantID string, draft agent.Result, epoch int64) revealOutcome {
+	sel attention.Selection, grantEnv protocol.Envelope, grantID string, draft agent.Result, epoch int64, deferred ...deferredPublishOptions) revealOutcome {
 
+	e.commitMu.RLock()
+	defer e.commitMu.RUnlock()
+	option := deferredPublishOptions{}
+	if len(deferred) > 0 {
+		option = deferred[0]
+	}
 	fresh, err := e.roomHistory(ctx, roomID)
 	if err != nil {
 		return revealAbort
 	}
-	if e.fenceViolated(fresh, roundID, roundOpenedSeq(fresh, roundID), epoch) {
-		e.revoke(ctx, roomID, grantEnv.EventID, grantID, roundID, stimulus, "room_paused", draft.Usage)
+	if reason := e.publicationRejectReason(fresh, roundID, epoch, option); reason != "" {
+		e.revoke(ctx, roomID, grantEnv.EventID, grantID, roundID, stimulus, reason, draft.Usage)
 		return revealRevoked
 	}
 	e.materializeDeliverAssets(ctx, roomID, sel.ParticipantID, &draft)
@@ -1325,13 +1403,43 @@ func (e *Engine) publishMessage(ctx context.Context, roomID, roundID string, sti
 			},
 		}
 	}
+	if len(deferred) > 0 && deferred[0].deferred {
+		if msg.Metadata == nil {
+			msg.Metadata = map[string]any{}
+		}
+		msg.Metadata["deferred_attempt_id"] = deferred[0].attemptID
+		if deferred[0].path != "" {
+			msg.Metadata["path"] = deferred[0].path
+		}
+		if deferred[0].scenario != "" {
+			msg.Metadata["scenario"] = deferred[0].scenario
+		}
+	}
+	// 副作用完成后、首次正文 CAS 前再做一次完整提交复核。
+	fresh, err = e.roomHistory(ctx, roomID)
+	if err != nil {
+		return revealAbort
+	}
+	if reason := e.publicationRejectReason(fresh, roundID, epoch, option); reason != "" {
+		e.revoke(ctx, roomID, grantEnv.EventID, grantID, roundID, stimulus, reason, draft.Usage)
+		return revealRevoked
+	}
 	// 正文落库走 CAS：良性交错换期位重试，真迟到撤销。
 	expected := expectedVersionOf(fresh)
+	casCtx := ctx
+	cancelCAS := context.CancelFunc(func() {})
+	if !option.hardDeadline.IsZero() {
+		casCtx, cancelCAS = context.WithDeadline(ctx, option.hardDeadline)
+	}
+	defer cancelCAS()
 	for attempt := 0; attempt < 3; attempt++ {
-		if _, err := e.appendCAS(ctx, msg, expected); err == nil {
+		if _, err := e.appendCAS(casCtx, msg, expected); err == nil {
 			e.debug(roomID, "agent 发言已发布", "round", roundID, "grant", grantID,
 				"participant", sel.ParticipantID, "event", msg.EventID)
 			return revealPublished
+		} else if errors.Is(err, context.DeadlineExceeded) || (!option.hardDeadline.IsZero() && !time.Now().Before(option.hardDeadline)) {
+			e.revoke(ctx, roomID, grantEnv.EventID, grantID, roundID, stimulus, "hard_deadline", draft.Usage)
+			return revealRevoked
 		} else if !errors.Is(err, ErrVersionConflict) {
 			return revealAbort
 		}
@@ -1339,8 +1447,8 @@ func (e *Engine) publishMessage(ctx context.Context, roomID, roundID string, sti
 		if err != nil {
 			return revealAbort
 		}
-		if e.fenceViolated(recheck, roomID, roundOpenedSeq(recheck, roundID), epoch) {
-			e.revoke(ctx, roomID, grantEnv.EventID, grantID, roundID, stimulus, "room_paused", draft.Usage)
+		if reason := e.publicationRejectReason(recheck, roundID, epoch, option); reason != "" {
+			e.revoke(ctx, roomID, grantEnv.EventID, grantID, roundID, stimulus, reason, draft.Usage)
 			return revealRevoked
 		}
 		expected = expectedVersionOf(recheck) // 良性交错：换新期位重试
@@ -1402,12 +1510,50 @@ func (e *Engine) runTask(ctx context.Context, profile agent.Profile, participant
 		}()
 	}
 	result, err := handle.Result()
+	if errors.Is(err, agent.ErrExecutionLate) {
+		if confirmed, ok := handle.(agent.ExecutionConfirmationHandle); ok {
+			result, _ = confirmed.ConfirmedResult()
+		}
+		if e.markAttemptStopped(task) {
+			err = nil
+		}
+	}
+	if errors.Is(err, agent.ErrCancelUnconfirmed) {
+		if confirmed, ok := handle.(agent.ExecutionConfirmationHandle); ok {
+			result, err = confirmed.ConfirmedResult()
+		}
+	}
 	if err != nil {
 		return agent.Result{}, fmt.Errorf("engine: result %s: %w", task.Kind, err)
 	}
 	e.debug(task.RoomID, "适配器任务完成", "task", task.TaskID, "kind", task.Kind,
 		"participant", participantID)
 	return result, nil
+}
+
+func (e *Engine) markAttemptStopped(task agent.Task) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	events, err := e.roomHistory(ctx, task.RoomID)
+	if err != nil {
+		return false
+	}
+	for _, run := range RunsOf(events) {
+		if run.RunID != task.AttemptID {
+			continue
+		}
+		if run.Status == "canceled" || run.Status == "unknown" {
+			return true
+		}
+		if run.Status != "requested" && run.Status != "running" {
+			return false
+		}
+		req := protocol.RunRequestedPayload{RunID: task.AttemptID, Assignee: task.ParticipantID}
+		e.appendRunTerminal(ctx, task.RoomID, req, protocol.EventRunCanceled,
+			mustJSON(protocol.RunCanceledPayload{RunID: task.AttemptID, Reason: "execution_stopped"}))
+		return true
+	}
+	return false
 }
 
 func (e *Engine) profileOf(participantID string) agent.Profile {

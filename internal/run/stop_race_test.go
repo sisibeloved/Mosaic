@@ -15,9 +15,11 @@ import (
 // 令 done 与 runCtx.Done() 在同一窗口就绪，命中竞态。
 type stopRacingExec struct {
 	started chan struct{}
+	input   ExecutionInput
 }
 
-func (e *stopRacingExec) Submit(ctx context.Context, _ ExecutionInput) (string, error) {
+func (e *stopRacingExec) Submit(ctx context.Context, in ExecutionInput) (string, error) {
+	e.input = in
 	close(e.started)
 	<-ctx.Done()
 	return "", ctx.Err()

@@ -104,7 +104,7 @@ func (s *session) Run(ctx context.Context, task agent.Task) (agent.Handle, error
 		return nil, fmt.Errorf("minimax: 不支持 observe（Capabilities.Observe=false）")
 	}
 	h := &handle{done: make(chan struct{})}
-	taskCtx, cancel := context.WithTimeout(ctx, s.adapter.cfg.Timeout)
+	task, taskCtx, cancel := agent.WithTaskBudget(ctx, task, s.adapter.cfg.Timeout)
 	h.cancel = cancel
 	go s.execute(taskCtx, task, h)
 	return h, nil
@@ -118,6 +118,14 @@ func (s *session) Close()        {}
 // 决策 JSON 形态同入，见 errGenerateNoBody）。
 func (s *session) execute(taskCtx context.Context, task agent.Task, h *handle) {
 	defer close(h.done)
+	defer func() {
+		if s.adapter.cfg.WSLDistro != "" && taskCtx.Err() != nil {
+			h.mu.Lock()
+			h.stale = false
+			h.err = fmt.Errorf("%w: minimax WSL guest 停止回执缺失", agent.ErrCancelUnconfirmed)
+			h.mu.Unlock()
+		}
+	}()
 
 	prompt, err := buildPrompt(task)
 	if err != nil {
@@ -128,7 +136,9 @@ func (s *session) execute(taskCtx context.Context, task agent.Task, h *handle) {
 	parsed, err := s.execOnce(taskCtx, task, prompt)
 	if err != nil {
 		if taskCtx.Err() != nil {
+			h.mu.Lock()
 			h.stale = true // 取消/超时：不发布正文，语义同迟到拒绝
+			h.mu.Unlock()
 			return
 		}
 		h.err = err
@@ -388,6 +398,9 @@ func (h *handle) Result() (agent.Result, error) {
 	<-h.done
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if errors.Is(h.err, agent.ErrCancelUnconfirmed) {
+		return h.result, h.err
+	}
 	if h.stale {
 		return agent.Result{}, agent.ErrStale
 	}
@@ -491,7 +504,7 @@ This is an internal arbitration request, not a message to the room: never answer
 
 const generateInstruction = `You are a participant in an ongoing group chat and have decided to reply.
 Write your chat message directly below — concise, conversational, addressed to the room (no speeches, no meta commentary).
-You are on a hard wall-clock budget for this turn (about 2 minutes, including any tool use): tools are fine for quick lookups, but keep to a few calls and finish within the budget — if deeper research would run over, answer from what you already have.
+{{BUDGET}}
 Reply with ONLY a JSON object, no prose, no code fences:
 {"body":"your public message","declared_relations":[]}
 The JSON must contain your public chat message in "body" — never an arbitration decision (action/silent/scores) or any other internal JSON.
@@ -549,7 +562,7 @@ func buildPrompt(task agent.Task) (string, error) {
 	case agent.KindEvaluateIntent:
 		return intentInstruction + "\n\n" + charterNote + "\nTask identity: " + ident + "\n\nStimulus: " + string(stimulus), nil
 	case agent.KindGenerate:
-		return generateInstruction + "\n\n" + charterNote + "\nTask identity: " + ident + "\n\nDiscussion: " + string(stimulus), nil
+		return agent.GenerateInstructionWithBudget(generateInstruction, task, time.Now()) + "\n\n" + charterNote + "\nTask identity: " + ident + "\n\nDiscussion: " + string(stimulus), nil
 	case agent.KindSummarize:
 		return summarizeInstruction + "\nTask identity: " + ident + "\n\nDiscussion: " + string(stimulus), nil
 	case agent.KindEvaluateClosure:

@@ -83,6 +83,12 @@ func TestWallClockEnforced(t *testing.T) {
 	if !ok || dlErr != nil || !dl.Equal(time.Date(2026, 11, 3, 12, 1, 0, 0, time.UTC)) {
 		t.Fatalf("deadline 快照: ok=%v deadline=%q err=%v", ok, run.Deadline, dlErr)
 	}
+	if !exec.input.HardDeadline.Equal(dl) || exec.input.BudgetSource != BudgetSourceMissionContract {
+		t.Fatalf("执行器须收到 running 起算的同一绝对期限与来源: %+v", exec.input)
+	}
+	if exec.input.AttemptID != run.RunID+":1" {
+		t.Fatalf("执行尝试身份缺失: %+v", exec.input)
+	}
 
 	// 未到期扫描不动
 	clock.Set("2026-11-03T12:00:30.000000000Z")
@@ -123,8 +129,9 @@ func TestWallClockEnforced(t *testing.T) {
 	f.svc.ScanOnce(ctx)
 }
 
-// TestWallClockUnsetNoDeadline 无墙钟（0 / 未设）不落 deadline、永不过期。
-func TestWallClockUnsetNoDeadline(t *testing.T) {
+// TestWallClockUnsetContractUsesRuntimeDefault 合同未设墙钟时合同 deadline 仍为空，
+// 但扫描与终态仲裁使用 started_at 派生的 Runtime 默认硬期限。
+func TestWallClockUnsetContractUsesRuntimeDefault(t *testing.T) {
 	f, clock, exec := newWallFixture(t)
 	ctx := context.Background()
 	go func() { _, _ = f.svc.ExecuteMission(ctx, MissionRef{MissionID: "mi_n", OwnerAgentID: "ag_x"}) }()
@@ -132,12 +139,18 @@ func TestWallClockUnsetNoDeadline(t *testing.T) {
 	waitForRunState(t, f.svc, "mi_n", StateRunning)
 	run, _, _ := f.svc.store.RunByID(ctx, latestRunID(t, f.svc, "mi_n"))
 	if run.Deadline != "" {
-		t.Fatalf("无墙钟不得落 deadline: %+v", run)
+		t.Fatalf("无墙钟不得落合同 deadline: %+v", run)
+	}
+	wantRuntimeDefault := time.Date(2026, 11, 3, 12, 30, 0, 0, time.UTC)
+	if !exec.input.HardDeadline.Equal(wantRuntimeDefault) || exec.input.BudgetSource != BudgetSourceRuntimeDefault {
+		t.Fatalf("无合同期限须另传显式 Runtime 默认硬预算，且不得污染合同字段: run=%+v input=%+v", run, exec.input)
 	}
 	clock.Set("2030-01-01T00:00:00.000000000Z")
 	f.svc.ScanOnce(ctx)
-	if _, ok, _ := f.svc.store.RunByID(ctx, latestRunID(t, f.svc, "mi_n")); !ok {
-		t.Fatal("run 行不应消失")
+	stored := waitForRunState(t, f.svc, "mi_n", StateCanceled)
+	ok := stored.RunID != ""
+	if !ok || stored.State != StateCanceled || stored.Deadline != "" {
+		t.Fatalf("默认硬期限到期须停止且合同字段仍为空: ok=%v run=%+v", ok, stored)
 	}
 	f.svc.SignalStopByMission(ctx, "mi_n", "cleanup") // 收尾释放执行器
 	time.Sleep(50 * time.Millisecond)

@@ -53,15 +53,18 @@ type Context struct {
 
 // Task 端口任务（域 → 适配器）。
 type Task struct {
-	TaskID        string    `json:"task_id"`
-	Kind          TaskKind  `json:"kind"`
-	ParticipantID string    `json:"participant_id"`
-	RoomID        string    `json:"room_id"`
-	ThreadID      string    `json:"thread_id"`
-	Epoch         string    `json:"epoch"`
-	Grant         *Grant    `json:"grant,omitempty"`
-	Deadline      time.Time `json:"deadline"`
-	Context       Context   `json:"context"`
+	TaskID        string      `json:"task_id"`
+	Kind          TaskKind    `json:"kind"`
+	ParticipantID string      `json:"participant_id"`
+	RoomID        string      `json:"room_id"`
+	ThreadID      string      `json:"thread_id"`
+	Epoch         string      `json:"epoch"`
+	Grant         *Grant      `json:"grant,omitempty"`
+	Purpose       TaskPurpose `json:"purpose,omitempty"`
+	AttemptID     string      `json:"attempt_id,omitempty"`
+	Deadline      time.Time   `json:"deadline"`
+	BudgetSource  string      `json:"budget_source,omitempty"`
+	Context       Context     `json:"context"`
 	// PreRun 交付前复核钩子（0.6.13 八审 #2）：会话 Boot 完成后、任务送入
 	// Session.Run **之前**调用——非 nil 错误即阻止交付（任务不下发）。用于
 	// 授权快照等"实际交付时点"的复核。

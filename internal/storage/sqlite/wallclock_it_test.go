@@ -93,3 +93,27 @@ func TestWallClockUpgradeIT(t *testing.T) {
 		t.Fatalf("升级后过期查询: %v %+v", err, expired)
 	}
 }
+
+func TestRuntimeDefaultWallClockStoreIT(t *testing.T) {
+	store, _ := openTempStore(t)
+	ctx := context.Background()
+	r := missionrun.Run{
+		RunID: "run_default_wc", MissionID: "mi_default_wc", Attempt: 1, LeaseID: "lse_default", ManifestID: "cmf_default",
+		RuntimeID: "rtx_t", BindingID: "bd_t", AgentID: "ag_t", State: missionrun.StateRunning,
+		FenceToken: "fnc_t", Generation: 1,
+		RequestedAt: "2026-11-03T12:00:00Z", StartedAt: "2026-11-03T12:00:00Z", UpdatedAt: "2026-11-03T12:00:00Z",
+	}
+	if _, err := store.CreateRun(ctx, r, 0, 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	expired, err := store.ListExpiredRunning(ctx, "2026-11-03T12:30:01Z")
+	if err != nil || len(expired) != 1 || expired[0].RunID != r.RunID {
+		t.Fatalf("Runtime 默认期限扫描: err=%v runs=%+v", err, expired)
+	}
+	r.State = missionrun.StateCompleted
+	r.ResultBlock = "late"
+	out, err := store.UpdateRunTerminal(ctx, r, nil, func() string { return "2026-11-03T12:30:01Z" })
+	if err != nil || out.State != missionrun.StateCanceled || out.Deadline != "" || out.ResultBlock != "" {
+		t.Fatalf("Runtime 默认期限终态仲裁: err=%v run=%+v", err, out)
+	}
+}

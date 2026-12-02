@@ -15,7 +15,6 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
-	"time"
 
 	"github.com/sisibeloved/Mosaic/internal/agent"
 	"github.com/sisibeloved/Mosaic/internal/protocol"
@@ -151,71 +150,9 @@ func (e *Engine) runReplyOrPass(ctx context.Context, roomID, roundID string, anc
 			remaining = append(remaining, s)
 			continue
 		}
-		t := time.Now()
-		if e.cfg.OnDraft != nil {
-			e.cfg.OnDraft(roomID, s.ParticipantID, agent.DraftUpdate{Kind: "stage", Stage: "reply_or_pass"})
-		}
-		res, err := e.runTask(ctx, s.Profile, s.ParticipantID, agent.Task{
-			TaskID:        e.cfg.NewID("rop"),
-			Kind:          agent.KindReplyOrPass,
-			ParticipantID: s.ParticipantID,
-			RoomID:        roomID,
-			Epoch:         roundID,
-			Context:       evalContext,
-		})
-		ms := msSince(t)
-		if err != nil {
-			if ctx.Err() == nil {
-				e.warn(roomID, "reply_or_pass 调用失败，该座按失败收口（不回退重跑）", "seat", s.ParticipantID, "err", err)
-				e.seatStatus(roomID, s.ParticipantID, "rop_failed", err.Error())
-				e.recordROPSilent(ctx, roomID, roundID, anchor, s.ParticipantID, "reply_or_pass 调用失败，弃权（不回退）", scenario)
-				e.ropMetric(roomID, s.ParticipantID, scenario, "reply_or_pass", "failed", ms)
-			}
-			silent++
-			continue
-		}
-		action, _ := res.Data["action"].(string)
-		switch action {
-		case "speak":
-			body, _ := res.Data["body"].(string)
-			clean, _, gerr := agent.PublishGate(body, res.Data["declared_relations"])
-			if gerr != nil || strings.TrimSpace(clean) == "" {
-				e.warn(roomID, "reply_or_pass speak 未过发布门，按失败收口", "seat", s.ParticipantID)
-				e.seatStatus(roomID, s.ParticipantID, "rop_failed", "speak 未过发布门")
-				e.recordROPSilent(ctx, roomID, roundID, anchor, s.ParticipantID, "reply_or_pass 结果不可发布，弃权", scenario)
-				e.ropMetric(roomID, s.ParticipantID, scenario, "reply_or_pass", "failed", ms)
-				silent++
-				continue
-			}
-			payload := map[string]any{"body": clean, "addressed_to": []string{}, "relations": []any{}}
-			// RFC-0014 §2.7 / RFC-0017 §4.3：ROP 面不接受 doc_ops/sheet_ops（v1），
-			// 但模型自报的既有文档引用不剥除（白名单化透传——引用卡片是叙事的一部分）。
-			if refs := sanitizeDocRefs(res.Data["refs"]); len(refs) > 0 {
-				payload["refs"] = refs
-			}
-			env := e.newEnv(roomID, protocol.EventMessagePosted,
-				protocol.Actor{ParticipantID: s.ParticipantID, Kind: "agent"}, anchor.EventID, roundID,
-				payload)
-			env.Metadata = map[string]any{"path": "reply_or_pass", "scenario": scenario}
-			if _, err := e.append(ctx, env); err != nil {
-				e.warn(roomID, "reply_or_pass 发布落库失败", "seat", s.ParticipantID, "err", err)
-				silent++
-				continue
-			}
-			e.recordROPIntent(ctx, roomID, roundID, anchor, s.ParticipantID, "speak", rationaleOf(res.Data), scenario)
-			published++
-			e.ropMetric(roomID, s.ParticipantID, scenario, "reply_or_pass", "published", ms)
-		case "pass":
-			e.recordROPSilent(ctx, roomID, roundID, anchor, s.ParticipantID, rationaleOf(res.Data), scenario)
-			silent++
-			e.ropMetric(roomID, s.ParticipantID, scenario, "reply_or_pass", "passed", ms)
-		default:
-			e.warn(roomID, "reply_or_pass 结构非法，该座失败收口", "seat", s.ParticipantID, "action", action)
-			e.seatStatus(roomID, s.ParticipantID, "rop_failed", "结构非法")
-			e.recordROPSilent(ctx, roomID, roundID, anchor, s.ParticipantID, "reply_or_pass 结构非法，弃权", scenario)
-			e.ropMetric(roomID, s.ParticipantID, scenario, "reply_or_pass", "failed", ms)
-			silent++
-		}
+		publishedN, silentN := e.runROPWithDefer(ctx, roomID, roundID, anchor, s, scenario, evalContext)
+		published += publishedN
+		silent += silentN
 	}
 	return remaining, published, silent
 }

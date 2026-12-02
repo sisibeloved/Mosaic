@@ -343,6 +343,8 @@ function latestRoundBySeat(scorecard: ScorecardItem[]): RoundSeat[] {
 const FAILURE_TEXT: Record<SeatFailure["status"], string> = {
   eval_failed: "评估失败",
   generate_failed: "生成失败",
+  cancel_unconfirmed: "取消未确认",
+  late_result: "晚结果仅审计，未发布",
 };
 
 function MembersSegment({

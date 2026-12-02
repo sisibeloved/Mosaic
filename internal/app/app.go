@@ -885,6 +885,7 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 			Tenant:             "ten_local",
 		})
 		enginePtr.Store(engine)
+		supervisor.SetExecutionStatusSink(executionStatusSink(opts.DataDir, httpapi.DraftConsumer(hub), httpapi.SeatStatusConsumer(hub)))
 		engine.RecoverClaims() // 崩溃窗口重驱动（二轮审校 #9）
 		engine.RecoverRuns()   // M4-1：running 态无活进程 → run.unknown（结果未知，不自动重跑）
 		go func() {
@@ -1313,8 +1314,9 @@ func (e supervisorExecutor) Submit(ctx context.Context, in missionrun.ExecutionI
 	h, err := e.supervisor.Submit(ctx, profile, agent.Task{
 		TaskID: "mrun:" + in.RunID, Kind: agent.KindGenerate,
 		ParticipantID: in.AgentID, RoomID: "mrun:" + in.RunID, // 七审既有 P1：会话按 Run 隔离（撤权重装配后不复用旧线程——旧线程携带已撤销上下文；任务连续性由 Inline 每次全量重递）
-		Deadline: time.Now().Add(30 * time.Minute),
-		Context:  agent.Context{Inline: in.Inline},
+		Purpose: agent.PurposeMission, AttemptID: in.AttemptID,
+		Deadline: in.HardDeadline, BudgetSource: in.BudgetSource,
+		Context: agent.Context{Inline: in.Inline},
 		// 八审 #2：交付时点复核经 supervisor——**Boot 完成后**、任务送入
 		// Session.Run 之前（Boot 期间撤权的窗口在此收口；失败即阻止交付）。
 		PreRun: in.PreDeliver,
@@ -1323,6 +1325,20 @@ func (e supervisorExecutor) Submit(ctx context.Context, in missionrun.ExecutionI
 		return "", err
 	}
 	res, err := h.Result()
+	if errors.Is(err, agent.ErrExecutionLate) || errors.Is(err, agent.ErrCancelUnconfirmed) {
+		if confirmed, ok := h.(agent.ExecutionConfirmationHandle); ok {
+			res, err = confirmed.ConfirmedResult()
+			if errors.Is(err, agent.ErrCancelUnconfirmed) {
+				return "", missionrun.ErrExecutionUnconfirmed
+			}
+			body, _ := res.Data["body"].(string)
+			if err == nil {
+				return body, missionrun.ErrExecutionStopped
+			}
+			return "", fmt.Errorf("%w: %v", missionrun.ErrExecutionStopped, err)
+		}
+		return "", missionrun.ErrExecutionUnconfirmed
+	}
 	if err != nil {
 		return "", err
 	}

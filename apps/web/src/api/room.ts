@@ -59,7 +59,7 @@ const SYSTEM_EVENT_TEXT: Record<string, string> = {
 
 /** 座位级进行中状态（计划 v1.11：静默期反馈 + draft.update 草稿预览）。 */
 export interface TypingState {
-  phase: "queued" | "evaluating" | "generating" | "validating" | "drafting";
+  phase: "queued" | "evaluating" | "generating" | "validating" | "drafting" | "delayed" | "suspected_stalled" | "cancel_pending" | "deferred" | "reply_or_pass";
   text?: string;
 }
 
@@ -69,7 +69,7 @@ interface DraftFrame {
   participant_id: string;
   kind: "text_delta" | "stage";
   text?: string;
-  stage?: "queued" | "evaluating" | "generating" | "validating";
+  stage?: "queued" | "evaluating" | "generating" | "validating" | "drafting" | "delayed" | "suspected_stalled" | "cancel_pending" | "deferred" | "reply_or_pass";
 }
 
 /** M3-2 收束摘要（快照 closures 视图）。 */
@@ -128,7 +128,7 @@ interface WaveSkipFrame {
 /** 座位级失败（M4-2 协作状态；seat.status 瞬态帧——断线不补发，面板标注时点）。 */
 export interface SeatFailure {
   participantID: string;
-  status: "eval_failed" | "generate_failed";
+  status: "eval_failed" | "generate_failed" | "cancel_unconfirmed" | "late_result";
   detail: string;
   at: string;
 }
@@ -137,7 +137,7 @@ export interface SeatFailure {
 interface SeatStatusFrame {
   room_id: string;
   participant_id: string;
-  status: "eval_failed" | "generate_failed";
+  status: "eval_failed" | "generate_failed" | "cancel_unconfirmed" | "late_result";
   detail: string;
 }
 

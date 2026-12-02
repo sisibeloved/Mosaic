@@ -186,6 +186,12 @@ func (f *fakeLeases) Release(ctx context.Context, _ string) error {
 	}
 	return nil
 }
+func (f *fakeLeases) releasedCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.released
+}
+
 func (f *fakeLeases) CheckFence(ctx context.Context, _, _ string) (bool, string, error) {
 	if err := ctx.Err(); err != nil {
 		return false, "", err

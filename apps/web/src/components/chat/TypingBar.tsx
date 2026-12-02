@@ -12,11 +12,18 @@ const PHASE_TEXT: Record<TypingState["phase"], string> = {
   generating: "正在生成",
   validating: "正在校验",
   drafting: "正在起草",
+  delayed: "已超过预计时间，仍在执行",
+  suspected_stalled: "疑似停滞，正在核查",
+  cancel_pending: "正在确认停止",
+  deferred: "仍在执行，完成后补充",
+  reply_or_pass: "正在决定是否回应",
 };
 
 const FAILURE_TEXT: Record<SeatFailure["status"], string> = {
   eval_failed: "评估失败",
   generate_failed: "生成失败",
+  cancel_unconfirmed: "取消未确认",
+  late_result: "晚结果仅审计，未发布",
 };
 
 export function TypingBar({

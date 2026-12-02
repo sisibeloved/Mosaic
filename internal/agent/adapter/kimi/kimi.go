@@ -37,7 +37,9 @@ package kimi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -130,8 +132,8 @@ func (s *session) Run(ctx context.Context, task agent.Task) (agent.Handle, error
 	if task.Kind == agent.KindObserve {
 		return nil, fmt.Errorf("kimi: 不支持 observe（Capabilities.Observe=false）")
 	}
-	h := &handle{done: make(chan struct{})}
-	taskCtx, cancel := context.WithTimeout(ctx, s.adapter.cfg.Timeout)
+	task, taskCtx, cancel := agent.WithTaskBudget(ctx, task, s.adapter.cfg.Timeout)
+	h := &handle{done: make(chan struct{}), events: make(chan agent.ExecutionEvent, 256), runID: task.RoomID, attemptID: task.AttemptID}
 	h.cancel = cancel
 	go s.execute(ctx, taskCtx, task, h)
 	return h, nil
@@ -146,6 +148,15 @@ func (s *session) Close()        {}
 // taskCtx 为带 Timeout 的任务 ctx——两者分流超时/取消语义（见下）。
 func (s *session) execute(ctx, taskCtx context.Context, task agent.Task, h *handle) {
 	defer close(h.done)
+	defer close(h.events)
+	defer func() {
+		if s.adapter.cfg.WSLDistro != "" && taskCtx.Err() != nil {
+			h.mu.Lock()
+			h.stale = false
+			h.err = fmt.Errorf("%w: kimi WSL guest 停止回执缺失", agent.ErrCancelUnconfirmed)
+			h.mu.Unlock()
+		}
+	}()
 
 	prompt, err := buildPrompt(task)
 	if err != nil {
@@ -157,7 +168,7 @@ func (s *session) execute(ctx, taskCtx context.Context, task agent.Task, h *hand
 		return
 	}
 
-	parsed, err := s.execOnce(taskCtx, task, prompt)
+	parsed, err := s.execOnce(taskCtx, task, prompt, h, "1")
 	if err != nil {
 		// 超时与取消分流（2026-11-21 真机实证：kimi 2.7.2 研究型生成的多步工具
 		// 循环叠加上游 LLM 请求停滞，180s 时限被击穿后误报 stale grant——ErrStale
@@ -169,7 +180,9 @@ func (s *session) execute(ctx, taskCtx context.Context, task agent.Task, h *hand
 			return
 		}
 		if taskCtx.Err() != nil {
+			h.mu.Lock()
 			h.stale = true // 引擎取消/关停：迟到拒绝语义不变
+			h.mu.Unlock()
 			return
 		}
 		h.err = err
@@ -177,7 +190,7 @@ func (s *session) execute(ctx, taskCtx context.Context, task agent.Task, h *hand
 	}
 	h.result, h.err = mapResult(task.Kind, parsed)
 	if h.err != nil && strictJSONTask(task.Kind) && taskCtx.Err() == nil {
-		h.result, h.err = s.retryStrictTask(ctx, taskCtx, task, prompt, h.err)
+		h.result, h.err = s.retryStrictTask(ctx, taskCtx, task, prompt, h, h.err)
 	}
 	if h.err == nil && task.Kind == agent.KindGenerate && h.result.Block == agent.BlockPublicDraft {
 		h.sanitizePublish() // history_request 非发布物，不过发布门
@@ -187,7 +200,7 @@ func (s *session) execute(ctx, taskCtx context.Context, task agent.Task, h *hand
 // execOnce 单次 kimi -p 全链：argv 组装（-S 连续性）→ sh -c 'exec "$@" -p "$(cat)"'
 // 包装（提示词走 stdin，kimi -p 不读 stdin 由 sh 代入 argv）→ 执行 → stream 解析 →
 // 执行级错误检查（退出码/空输出）。映射级错误（mapResult）留给调用方。
-func (s *session) execOnce(taskCtx context.Context, task agent.Task, prompt string) (Parsed, error) {
+func (s *session) execOnce(taskCtx context.Context, task agent.Task, prompt string, h *handle, callID string) (Parsed, error) {
 	s.mu.Lock()
 	sessID := s.sessID
 	s.mu.Unlock()
@@ -203,18 +216,49 @@ func (s *session) execOnce(taskCtx context.Context, task agent.Task, prompt stri
 	// rune 上限及其诱因 Windows CreateProcess ≈32k 出局）；$(cat) 剥除尾换行无害。
 	argv := append([]string{"sh", "-c", `exec "$@" -p "$(cat)"`, "sh"}, args...)
 
-	stdout, code, err := s.execer().Exec(taskCtx, argv, s.envFor(), s.adapter.cfg.WorkDir, prompt)
-	if err != nil {
-		return Parsed{}, fmt.Errorf("kimi: exec: %w", err)
+	execer := s.execer()
+	var parsed Parsed
+	stdout, stderr := "", ""
+	code := 0
+	if streamer, ok := execer.(StreamingExecer); ok {
+		var sequence uint64
+		result, err := streamer.ExecStreaming(taskCtx, argv, s.envFor(), s.adapter.cfg.WorkDir, prompt, func(out StreamOutput) {
+			if out.Stream != "stdout" {
+				return
+			}
+			sequence++
+			if out.EOF {
+				h.emit(callID, agent.ExecutionObservation, "stdout_eof", sequence, "")
+				return
+			}
+			for _, event := range consumeStreamLine(&parsed, out.Line) {
+				h.emit(callID, event.kind, event.name, sequence, event.fingerprint, event.toolCallID)
+			}
+		})
+		if err != nil {
+			return parsed, fmt.Errorf("kimi: exec: %w", err)
+		}
+		stdout, stderr, code = result.Stdout, result.Stderr, result.ExitCode
+	} else {
+		var err error
+		stdout, code, err = execer.Exec(taskCtx, argv, s.envFor(), s.adapter.cfg.WorkDir, prompt)
+		if err != nil {
+			return Parsed{}, fmt.Errorf("kimi: exec: %w", err)
+		}
+		parsed = ParseStream([]byte(stdout))
+		h.emit(callID, agent.ExecutionObservation, "final_only", 1, "")
 	}
-	parsed := ParseStream([]byte(stdout))
 	if parsed.SessionID != "" && parsed.SessionID != sessID {
 		s.mu.Lock()
 		s.sessID = parsed.SessionID
 		s.mu.Unlock()
 	}
 	if code != 0 {
-		return parsed, fmt.Errorf("kimi: kimi 退出码 %d：%s", code, diagLineOf(stdout, 200))
+		diagnostic := stderr
+		if diagnostic == "" {
+			diagnostic = stdout
+		}
+		return parsed, fmt.Errorf("kimi: kimi 退出码 %d：%s", code, diagLineOf(diagnostic, 200))
 	}
 	if len(parsed.Messages) == 0 {
 		return parsed, fmt.Errorf("kimi: 无 assistant 输出")
@@ -227,8 +271,8 @@ func (s *session) execOnce(taskCtx context.Context, task agent.Task, prompt stri
 // JSON 串内嵌未转义直引号）时，矫正追记附在原提示词之后（同会话：模型可见自己
 // 的跑偏输出），恢复该座位；仍失败则保留末次错误并附输出首行，排障不再依赖
 // CLI 侧转录。kimi 无 usage 面（UsageReporting=false），无两跳合计入账问题。
-func (s *session) retryStrictTask(ctx, taskCtx context.Context, task agent.Task, prompt string, firstErr error) (agent.Result, error) {
-	second, err := s.execOnce(taskCtx, task, prompt+correctiveNote(task.Kind))
+func (s *session) retryStrictTask(ctx, taskCtx context.Context, task agent.Task, prompt string, h *handle, firstErr error) (agent.Result, error) {
+	second, err := s.execOnce(taskCtx, task, prompt+correctiveNote(task.Kind), h, "2")
 	if err != nil {
 		// 超时/取消分流同 execute（首段注释）：超时如实报，取消保留原语义。
 		if taskCtx.Err() != nil && ctx.Err() == nil {
@@ -351,8 +395,11 @@ func kimiEnvWithHome(kimiPath, home string) []string {
 
 // handle 单任务句柄：同步等待结果；Cancel 置位后 Result 报 ErrStale。
 type handle struct {
-	done   chan struct{}
-	cancel context.CancelFunc
+	done      chan struct{}
+	cancel    context.CancelFunc
+	events    chan agent.ExecutionEvent
+	runID     string
+	attemptID string
 
 	mu     sync.Mutex
 	stale  bool
@@ -364,6 +411,22 @@ func (h *handle) Updates() <-chan agent.DraftUpdate {
 	ch := make(chan agent.DraftUpdate)
 	close(ch) // 无草稿流能力（Capabilities.Streaming=false）
 	return ch
+}
+
+func (h *handle) ExecutionEvents() <-chan agent.ExecutionEvent { return h.events }
+
+func (h *handle) emit(callID string, kind agent.ExecutionEventKind, name string, sequence uint64, fingerprint string, toolCallID ...string) {
+	event := agent.ExecutionEvent{
+		RunID: h.runID, AttemptID: h.attemptID, CallID: callID,
+		Kind: kind, Name: name, Sequence: sequence, Fingerprint: fingerprint, ObservedAt: time.Now(),
+	}
+	if len(toolCallID) > 0 {
+		event.ToolCallID = toolCallID[0]
+	}
+	select {
+	case h.events <- event:
+	default:
+	}
 }
 
 func (h *handle) Cancel() {
@@ -379,6 +442,9 @@ func (h *handle) Result() (agent.Result, error) {
 	<-h.done
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if errors.Is(h.err, agent.ErrCancelUnconfirmed) {
+		return h.result, h.err
+	}
 	if h.stale {
 		return agent.Result{}, agent.ErrStale
 	}
@@ -394,35 +460,69 @@ type Parsed struct {
 }
 
 type streamLine struct {
-	Role    string `json:"role"`
-	Type    string `json:"type"`
-	Content string `json:"content"`
+	Role       string `json:"role"`
+	Type       string `json:"type"`
+	Content    string `json:"content"`
+	ToolCallID string `json:"tool_call_id"`
+	ToolCalls  []struct {
+		ID string `json:"id"`
+	} `json:"tool_calls"`
 	// session.resume_hint 的 session_id 在顶层
 	SessionID string `json:"session_id"`
 }
 
-// ParseStream 解析 kimi -p --output-format stream-json 的 JSONL 输出；
-// 非 JSON 行忽略（stderr 混入等噪声——官方文档：诊断信息走 stderr，但进程执行面
-// 合并两流，防御性跳过）。
+type classifiedStreamEvent struct {
+	kind        agent.ExecutionEventKind
+	name        string
+	toolCallID  string
+	fingerprint string
+}
+
+// ParseStream 解析 kimi -p --output-format stream-json 的 JSONL 输出。
+// 生产流式路径与整段降级路径共用同一行分类，stderr 不进入此解析面。
 func ParseStream(raw []byte) Parsed {
 	var out Parsed
 	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || !strings.HasPrefix(line, "{") {
-			continue
-		}
-		var ev streamLine
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			continue
-		}
-		switch {
-		case ev.Role == "assistant" && ev.Content != "":
-			out.Messages = append(out.Messages, ev.Content)
-		case ev.Role == "meta" && ev.Type == "session.resume_hint" && ev.SessionID != "":
-			out.SessionID = ev.SessionID
-		}
+		_ = consumeStreamLine(&out, line)
 	}
 	return out
+}
+
+func consumeStreamLine(out *Parsed, line string) []classifiedStreamEvent {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return nil
+	}
+	fingerprint := fmt.Sprintf("%x", sha256.Sum256([]byte(line)))
+	var ev streamLine
+	if !strings.HasPrefix(line, "{") || json.Unmarshal([]byte(line), &ev) != nil {
+		return []classifiedStreamEvent{{kind: agent.ExecutionObservation, name: "parse_error", fingerprint: fingerprint}}
+	}
+	if ev.Role == "assistant" && len(ev.ToolCalls) > 0 {
+		events := make([]classifiedStreamEvent, 0, len(ev.ToolCalls))
+		for _, call := range ev.ToolCalls {
+			if call.ID != "" {
+				events = append(events, classifiedStreamEvent{kind: agent.ExecutionProgress, name: "tool_started", toolCallID: call.ID, fingerprint: fingerprint})
+			}
+		}
+		if len(events) > 0 {
+			return events
+		}
+	}
+	switch {
+	case ev.Role == "assistant" && ev.Content != "":
+		out.Messages = append(out.Messages, ev.Content)
+		return []classifiedStreamEvent{{kind: agent.ExecutionActivity, name: "assistant", fingerprint: fingerprint}}
+	case ev.Role == "tool" && ev.ToolCallID != "":
+		return []classifiedStreamEvent{{kind: agent.ExecutionProgress, name: "tool_finished", toolCallID: ev.ToolCallID, fingerprint: fingerprint}}
+	case ev.Role == "meta" && ev.Type == "session.resume_hint" && ev.SessionID != "":
+		out.SessionID = ev.SessionID
+		return []classifiedStreamEvent{{kind: agent.ExecutionHeartbeat, name: ev.Type, fingerprint: fingerprint}}
+	case ev.Role == "meta" && ev.Type != "":
+		return []classifiedStreamEvent{{kind: agent.ExecutionHeartbeat, name: ev.Type, fingerprint: fingerprint}}
+	default:
+		return []classifiedStreamEvent{{kind: agent.ExecutionObservation, name: "unrecognized_event", fingerprint: fingerprint}}
+	}
 }
 
 func firstLineOf(s string, max int) string {
@@ -462,7 +562,7 @@ This is an internal arbitration request, not a message to the room: never answer
 
 const generateInstruction = `You are a participant in an ongoing group chat and have decided to reply.
 Write your chat message directly below — concise, conversational, addressed to the room (no speeches, no meta commentary).
-You are on a hard wall-clock budget for this turn (about 2 minutes, including any tool use): tools are fine for quick lookups, but keep to a few calls and finish within the budget — if deeper research would run over, answer from what you already have.
+{{BUDGET}}
 Reply with ONLY a JSON object, no prose, no code fences:
 {"body":"your public message","declared_relations":[]}
 The JSON must contain your public chat message in "body" — never an arbitration decision (action/silent/scores) or any other internal JSON.
@@ -520,7 +620,7 @@ func buildPrompt(task agent.Task) (string, error) {
 	case agent.KindEvaluateIntent:
 		return intentInstruction + "\n\n" + charterNote + "\nTask identity: " + ident + "\n\nStimulus: " + string(stimulus), nil
 	case agent.KindGenerate:
-		return generateInstruction + "\n\n" + charterNote + "\nTask identity: " + ident + "\n\nDiscussion: " + string(stimulus), nil
+		return agent.GenerateInstructionWithBudget(generateInstruction, task, time.Now()) + "\n\n" + charterNote + "\nTask identity: " + ident + "\n\nDiscussion: " + string(stimulus), nil
 	case agent.KindSummarize:
 		return summarizeInstruction + "\nTask identity: " + ident + "\n\nDiscussion: " + string(stimulus), nil
 	case agent.KindEvaluateClosure:
@@ -688,7 +788,8 @@ func (p *processExecer) Exec(ctx context.Context, argv []string, env []string, d
 // wslExecer 把任务交给发行版内执行：wsl.exe -d <distro> -- env -i K=V... sh -c cd 包装。
 // env -i 口径与 codex 一致（复审 #7：发行版默认环境/WSLENV 透传不继承）。
 type wslExecer struct {
-	distro string
+	distro         string
+	commandContext func(context.Context, string, ...string) *exec.Cmd
 }
 
 // wslArgs 构造 wsl.exe 参数（纯函数，UT 覆盖）：kimi 无 -C 等价物——

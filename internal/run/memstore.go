@@ -196,8 +196,8 @@ func (m *MemStore) VerifyGrantFingerprint(context.Context, string, string, strin
 	return nil
 }
 
-// UpdateRunTerminal 终态写入 + 写锁后墙钟裁决（四审 #6；临界区内与 SQLite
-// 事务面同语义：期限已过改按 canceled 落终态，迟到正文只审计）。
+// UpdateRunTerminal 终态写入 + 写锁后墙钟裁决（临界区内与 SQLite
+// 事务面同语义：合同期限或 Runtime 默认有效期限已过即改按 canceled，合同 deadline 不改写）。
 func (m *MemStore) UpdateRunTerminal(_ context.Context, r Run, events []Event, nowFn func() string) (Run, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -205,9 +205,9 @@ func (m *MemStore) UpdateRunTerminal(_ context.Context, r Run, events []Event, n
 		return Run{}, ErrRunNotFound
 	}
 	stopCause := ""
-	if r.Deadline != "" {
+	if effectiveDeadline := HardDeadlineOf(r); effectiveDeadline != "" {
 		if nowT, err := time.Parse(time.RFC3339Nano, nowFn()); err == nil {
-			if dl, derr := time.Parse(time.RFC3339Nano, r.Deadline); derr == nil && !nowT.Before(dl) {
+			if dl, derr := time.Parse(time.RFC3339Nano, effectiveDeadline); derr == nil && !nowT.Before(dl) {
 				stopCause = CauseWallClockExceeded
 			}
 		}
@@ -275,10 +275,10 @@ func (m *MemStore) ListExpiredRunning(_ context.Context, now string) ([]Run, err
 	defer m.mu.Unlock()
 	var out []Run
 	for _, r := range m.runs {
-		if r.State != StateRunning || r.Deadline == "" {
+		if r.State != StateRunning {
 			continue
 		}
-		dT, perr := time.Parse(time.RFC3339Nano, r.Deadline)
+		dT, perr := time.Parse(time.RFC3339Nano, HardDeadlineOf(r))
 		if perr != nil || !dT.Before(nowT) {
 			continue
 		}

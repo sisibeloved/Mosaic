@@ -69,6 +69,7 @@ func (e *Engine) runMemoryReview(ctx context.Context, roomID string, ref reviewR
 		ParticipantID: ref.assignee,
 		RoomID:        roomID,
 		Epoch:         ref.roundID,
+		Purpose:       agent.PurposeRoomChat,
 		Context:       agent.Context{Inline: asm.Inline, ReceiptRef: asm.Receipt.ReceiptID},
 	})
 	if err != nil {

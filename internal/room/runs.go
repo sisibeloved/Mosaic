@@ -11,6 +11,7 @@ package room
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -348,17 +349,19 @@ func (e *Engine) executeRun(ctx context.Context, roomID string, req protocol.Run
 		cancel()
 	}()
 
+	timeout := e.runTimeoutLimit()
+	hardDeadline := time.Now().Add(timeout)
 	// started（执行器回执——状态由回执产生，不由正文推断）
-	if !e.appendRunEvent(ctx, roomID, protocol.EventRunStarted,
-		mustJSON(protocol.RunStartedPayload{RunID: req.RunID, Assignee: req.Assignee})) {
+	if !e.appendRunEventWithMetadata(ctx, roomID, protocol.EventRunStarted,
+		mustJSON(protocol.RunStartedPayload{RunID: req.RunID, Assignee: req.Assignee}), map[string]any{
+			"hard_deadline": hardDeadline.UTC().Format(time.RFC3339Nano), "budget_source": agent.BudgetSourceRoomSetting,
+		}) {
 		e.appendRunTerminal(ctx, roomID, req, protocol.EventRunFailed,
 			mustJSON(protocol.RunFailedPayload{RunID: req.RunID, Assignee: req.Assignee, Error: "run.started 落库失败"}))
 		return
 	}
 
-	timeout := e.runTimeoutLimit()
-
-	runCtx, runCancel := context.WithTimeout(ctx, timeout)
+	runCtx, runCancel := context.WithDeadline(ctx, hardDeadline)
 	defer runCancel()
 
 	seat := e.seatOf(req.Assignee)
@@ -369,7 +372,9 @@ func (e *Engine) executeRun(ctx context.Context, roomID string, req protocol.Run
 	}
 	h, err := e.cfg.Agents.Submit(runCtx, seat.Profile, agent.Task{
 		TaskID: "run:" + req.RunID, Kind: agent.KindGenerate,
-		ParticipantID: req.Assignee, RoomID: roomID, Deadline: time.Now().Add(timeout),
+		ParticipantID: req.Assignee, RoomID: roomID,
+		Purpose: agent.PurposeRoomRun, AttemptID: req.RunID,
+		Deadline: hardDeadline, BudgetSource: agent.BudgetSourceRoomSetting,
 		Context: agent.Context{Inline: e.runContext(roomID, req)},
 	})
 	if err == nil {
@@ -380,8 +385,19 @@ func (e *Engine) executeRun(ctx context.Context, roomID string, req protocol.Run
 		e.runsMu.Unlock()
 		var res agent.Result
 		res, err = h.Result()
+		if errors.Is(err, agent.ErrExecutionLate) || errors.Is(err, agent.ErrCancelUnconfirmed) {
+			if confirmed, ok := h.(agent.ExecutionConfirmationHandle); ok {
+				res, _ = confirmed.ConfirmedResult()
+			}
+			body := strOf(res.Data["body"])
+			if body == "" && err != nil {
+				body = err.Error()
+			}
+			e.auditRunLate(ctx, roomID, req, body, "execution_stopped")
+			return
+		}
 		if err == nil {
-			e.completeRun(ctx, roomID, req, res)
+			e.completeRun(ctx, roomID, req, res, hardDeadline)
 			return
 		}
 	}
@@ -392,7 +408,7 @@ func (e *Engine) executeRun(ctx context.Context, roomID string, req protocol.Run
 	if err != nil {
 		errStr = err.Error()
 	}
-	if runCtx.Err() == context.DeadlineExceeded {
+	if runCtx.Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
 		errStr = fmt.Sprintf("执行超时（上限 %s）", timeout)
 	}
 	e.appendRunTerminal(ctx, roomID, req, protocol.EventRunFailed,
@@ -401,28 +417,37 @@ func (e *Engine) executeRun(ctx context.Context, roomID string, req protocol.Run
 
 // completeRun 结果回传：正文过发布门 → 以 assignee 名义发布 message.posted
 // （AppendEventsIf 迟到围栏 + 良性交错重试 3 次；房间暂停/被取消 → 迟到审计）。
-func (e *Engine) completeRun(ctx context.Context, roomID string, req protocol.RunRequestedPayload, res agent.Result) {
+func (e *Engine) completeRun(ctx context.Context, roomID string, req protocol.RunRequestedPayload, res agent.Result, hardDeadline time.Time) {
+	e.commitMu.RLock()
+	defer e.commitMu.RUnlock()
 	body, _, err := agent.PublishGate(strOf(res.Data["body"]), res.Data["declared_relations"])
 	if err != nil || strings.TrimSpace(body) == "" {
 		e.appendRunTerminal(ctx, roomID, req, protocol.EventRunFailed,
 			mustJSON(protocol.RunFailedPayload{RunID: req.RunID, Assignee: req.Assignee, Error: "执行结果不可发布（空正文/发布门拒绝）: " + truncateStr(fmt.Sprint(err), 400)}))
 		return
 	}
-	// 取消代次检查：canceled 已落则迟到——审计不发布
-	events, err := e.roomHistory(ctx, roomID)
-	if err == nil {
-		for _, v := range RunsOf(events) {
-			if v.RunID == req.RunID && (v.Status == "canceled" || v.Status == "unknown") {
-				e.appendRunTerminal(ctx, roomID, req, protocol.EventRunCompleted,
-					mustJSON(protocol.RunCompletedPayload{RunID: req.RunID, Assignee: req.Assignee, Late: true, Body: truncateStr(body, 8000)}))
-				return
-			}
-		}
+	profile := agent.Profile{ProfileID: "missing"}
+	if seat := e.seatOf(req.Assignee); seat != nil {
+		profile = seat.Profile
 	}
+	option := deferredPublishOptions{
+		attemptID: req.RunID, hardDeadline: hardDeadline, profile: profile,
+		participantID: req.Assignee, allowNewRounds: true,
+	}
+	publishCtx := ctx
+	cancelPublish := context.CancelFunc(func() {})
+	if !hardDeadline.IsZero() {
+		publishCtx, cancelPublish = context.WithDeadline(ctx, hardDeadline)
+	}
+	defer cancelPublish()
 	for attempt := 0; attempt < 3; attempt++ {
-		version, err := e.cfg.Store.RoomVersion(ctx, roomID)
+		events, err := e.roomHistory(ctx, roomID)
 		if err != nil {
 			break
+		}
+		if reason := e.publicationRejectReason(events, "", 0, option); reason != "" {
+			e.auditRunLate(ctx, roomID, req, body, reason)
+			return
 		}
 		msgPayload := map[string]any{"body": body, "addressed_to": []string{}, "relations": []any{}}
 		// RFC-0014 §2.7 / RFC-0017 §4.3：run 通道不接受 doc_ops/sheet_ops（v1），
@@ -438,24 +463,32 @@ func (e *Engine) completeRun(ctx context.Context, roomID string, req protocol.Ru
 			Payload:    mustJSON(msgPayload),
 			Metadata:   map[string]any{"run_id": req.RunID, "task_id": req.TaskID},
 		}
-		appended, err := e.appendCASRun(ctx, roomID, msgEnv, version)
+		appended, err := e.appendCASRun(publishCtx, roomID, msgEnv, expectedVersionOf(events))
 		if err == nil && len(appended) > 0 {
 			e.appendRunTerminal(ctx, roomID, req, protocol.EventRunCompleted,
 				mustJSON(protocol.RunCompletedPayload{RunID: req.RunID, Assignee: req.Assignee, ResultEventID: msgEnv.EventID}))
 			return
 		}
-		if err != nil {
-			break
-		}
-		// CAS 失败：回读判别——暂停=迟到（不发布）；良性交错=换期位重试
-		if e.roomPausedSince(ctx, roomID) {
-			e.appendRunTerminal(ctx, roomID, req, protocol.EventRunCompleted,
-				mustJSON(protocol.RunCompletedPayload{RunID: req.RunID, Assignee: req.Assignee, Late: true, Body: truncateStr(body, 8000)}))
+		if errors.Is(err, context.DeadlineExceeded) || (!hardDeadline.IsZero() && !time.Now().Before(hardDeadline)) {
+			e.auditRunLate(ctx, roomID, req, body, "hard_deadline")
 			return
+		}
+		if err != nil && !errors.Is(err, ErrVersionConflict) {
+			break
 		}
 	}
 	e.appendRunTerminal(ctx, roomID, req, protocol.EventRunFailed,
 		mustJSON(protocol.RunFailedPayload{RunID: req.RunID, Assignee: req.Assignee, Error: "结果发布失败（存储竞态）"}))
+}
+
+func (e *Engine) auditRunLate(ctx context.Context, roomID string, req protocol.RunRequestedPayload, body, reason string) {
+	_, status := deferredRunStatus(ctx, e, roomID, req.RunID)
+	if status == "" || status == "requested" || status == "running" {
+		e.appendRunTerminal(ctx, roomID, req, protocol.EventRunCanceled,
+			mustJSON(protocol.RunCanceledPayload{RunID: req.RunID, Reason: reason}))
+	}
+	e.appendRunTerminal(ctx, roomID, req, protocol.EventRunCompleted,
+		mustJSON(protocol.RunCompletedPayload{RunID: req.RunID, Assignee: req.Assignee, Late: true, Body: truncateStr(body, 8000)}))
 }
 
 // runContext 独立执行语境：指令 + 房间近窗 + 任务关联（不锚定波——run 与波解耦）。
@@ -490,11 +523,18 @@ func (e *Engine) runContext(roomID string, req protocol.RunRequestedPayload) map
 }
 
 func (e *Engine) appendRunEvent(ctx context.Context, roomID, typ string, payload []byte) bool {
+	return e.appendRunEventWithMetadata(ctx, roomID, typ, payload, nil)
+}
+
+func (e *Engine) appendRunEventWithMetadata(ctx context.Context, roomID, typ string, payload []byte, metadata map[string]any) bool {
+	if metadata == nil {
+		metadata = map[string]any{}
+	}
 	env := protocol.Envelope{
 		EventID: e.cfg.NewID("evt"), TenantID: e.cfg.Tenant, RoomID: roomID,
 		Type: typ, SchemaVersion: 1, OccurredAt: e.cfg.Clock(),
 		Actor:      protocol.Actor{ParticipantID: "system", Kind: "system"},
-		Visibility: protocol.Visibility{Kind: "public"}, Payload: payload, Metadata: map[string]any{},
+		Visibility: protocol.Visibility{Kind: "public"}, Payload: payload, Metadata: metadata,
 	}
 	_, err := e.cfg.Store.AppendEvents(ctx, []protocol.Envelope{env})
 	return err == nil

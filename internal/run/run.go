@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -135,6 +136,10 @@ var (
 	// ErrMissionTerminal Mission 已终态（accepted / canceled）——处置入口封闭
 	//（0.6.9 审校 #2：验收完成后不得改写处置事实）。
 	ErrMissionTerminal = errors.New("run: Mission 已终态，不可处置")
+	// ErrExecutionUnconfirmed 取消已请求，但执行器尚未确认真实退出；不得据此释放 lease。
+	ErrExecutionUnconfirmed = errors.New("run: 执行器取消未确认")
+	// ErrExecutionStopped 执行已停止，随后到来的实际结果只能审计，不能按普通成功发布。
+	ErrExecutionStopped = errors.New("run: 执行已停止，结果只允许审计")
 )
 
 // Run 一次执行尝试（run_ 前缀；attempt 同 Mission 递增）。
@@ -175,6 +180,12 @@ type Event struct {
 	OccurredAt string         `json:"occurred_at"`
 }
 
+const (
+	DefaultExecutionBudget      = 30 * time.Minute
+	BudgetSourceMissionContract = "mission_contract"
+	BudgetSourceRuntimeDefault  = "runtime_default"
+)
+
 // ExecutionInput 执行器输入：存档清单的完整内容块（契约/验收/近期消息——
 // 审校 #1：执行器须拿到实际任务正文，非仅清单 ID）。
 type ExecutionInput struct {
@@ -184,6 +195,10 @@ type ExecutionInput struct {
 	BindingID  string
 	RuntimeID  string
 	ManifestID string
+	AttemptID  string
+	// HardDeadline 是实际执行硬期限；Run.Deadline 仍只表达合同墙钟，空值语义不变。
+	HardDeadline time.Time
+	BudgetSource string
 	// Inline 执行语境——契约层内容块（目标/范围/验收标准/交付物/预算）
 	// Inline 执行语境——契约层内容块（契约/验收/近期消息——审校 #1：执行器须拿到实际任务正文，非仅清单 ID）。
 	Inline map[string]any
@@ -191,6 +206,28 @@ type ExecutionInput struct {
 	// 交付时点**（会话启动后、内容送出前）调用；非 nil 错误即放弃交付并把
 	// 错误作为执行结果上报——停止/错误仲裁照常适用）。
 	PreDeliver func() error
+}
+
+func HardDeadlineOf(r Run) string {
+	if r.Deadline != "" {
+		return r.Deadline
+	}
+	started, err := time.Parse(time.RFC3339Nano, r.StartedAt)
+	if err != nil {
+		return ""
+	}
+	return started.Add(DefaultExecutionBudget).UTC().Format(time.RFC3339Nano)
+}
+
+func executionBudgetOf(r Run) (time.Time, string) {
+	source := BudgetSourceRuntimeDefault
+	if r.Deadline != "" {
+		source = BudgetSourceMissionContract
+	}
+	if deadline, err := time.Parse(time.RFC3339Nano, HardDeadlineOf(r)); err == nil {
+		return deadline, source
+	}
+	return time.Now().Add(DefaultExecutionBudget), source
 }
 
 // Executor 执行面端口（阻塞至完成；app 注入 agent.Supervisor 适配）。
@@ -641,6 +678,9 @@ func (s *Service) ExecuteMission(ctx context.Context, ref MissionRef) (Run, erro
 		return Run{}, fmt.Errorf("run: 残留围栏读取失败（%s）：%w", ref.MissionID, err)
 	}
 	for _, r := range runs {
+		if r.State == StateCanceled && strings.Contains(r.ErrorText, "取消未确认") {
+			return Run{}, fmt.Errorf("%w（mission %s，run %s 停止尚未确认）", ErrResidueUnresolved, ref.MissionID, r.RunID)
+		}
 		if r.State == StateUnknown && r.Resolution == "" {
 			if st, _, serr := s.missions.StatusOf(ctx, ref.MissionID); serr == nil && st == "ready" {
 				return Run{}, fmt.Errorf("%w（mission %s，run %s）", ErrResidueUnresolved, ref.MissionID, r.RunID)
@@ -784,8 +824,10 @@ func (s *Service) ExecuteMission(ctx context.Context, ref MissionRef) (Run, erro
 			r.Deadline = t.Add(time.Duration(wallClock) * time.Second).UTC().Format(time.RFC3339Nano)
 		}
 	}
+	hardDeadline, budgetSource := executionBudgetOf(r)
 	if err := s.store.UpdateRun(ctx, r, []Event{{
-		RunID: r.RunID, EventType: EventStarted, OccurredAt: now, Payload: map[string]any{},
+		RunID: r.RunID, EventType: EventStarted, OccurredAt: now,
+		Payload: map[string]any{"hard_deadline": hardDeadline.UTC().Format(time.RFC3339Nano), "budget_source": budgetSource},
 	}}); err != nil {
 		ferr := s.finalizeWithCleanup(func(cc context.Context) error {
 			return s.finalizeFailed(cc, &r, "run.started 落库失败: "+err.Error(), lease.LeaseID)
@@ -846,6 +888,8 @@ func (s *Service) ExecuteMission(ctx context.Context, ref MissionRef) (Run, erro
 		block, err := s.executor.Submit(runCtx, ExecutionInput{
 			RunID: r.RunID, MissionID: r.MissionID, AgentID: r.AgentID,
 			BindingID: r.BindingID, RuntimeID: r.RuntimeID, ManifestID: r.ManifestID,
+			AttemptID:    r.RunID + ":" + strconv.Itoa(r.Attempt),
+			HardDeadline: hardDeadline, BudgetSource: budgetSource,
 			Inline: manifestInline(manifest), PreDeliver: preDeliver,
 		})
 		done <- execResult{block: block, err: err}
@@ -869,8 +913,30 @@ func (s *Service) ExecuteMission(ctx context.Context, ref MissionRef) (Run, erro
 		stopCause := ""
 		if cause, ok := s.stops.cause(r.RunID); ok && cause != "" {
 			stopCause = cause
-		} else if deadlinePassed(r.Deadline, s.now()) {
+		} else if deadlinePassed(HardDeadlineOf(r), s.now()) {
 			stopCause = CauseWallClockExceeded
+		}
+		if errors.Is(res.err, ErrExecutionStopped) {
+			if stopCause == "" {
+				stopCause = "execution_stopped"
+			}
+			if res.block != "" {
+				res.err = nil
+			}
+			done <- res
+			if err := s.finalizeStopped(cleanupCtx, &r, lease, stopCause, done); err != nil {
+				return r, fmt.Errorf("%w：%v", ErrTerminalWrite, err)
+			}
+			return r, nil
+		}
+		if errors.Is(res.err, ErrExecutionUnconfirmed) {
+			if stopCause == "" {
+				stopCause = "cancel_unconfirmed"
+			}
+			if err := s.finalizeStopped(cleanupCtx, &r, lease, stopCause, nil); err != nil {
+				return r, fmt.Errorf("%w：%v", ErrTerminalWrite, err)
+			}
+			return r, nil
 		}
 		if stopCause != "" {
 			done <- res
@@ -1088,7 +1154,7 @@ func (s *Service) finalizeRun(ctx context.Context, r *Run, lease Lease, state, e
 		stopCause := ""
 		if cause, ok := s.stops.cause(r.RunID); ok && cause != "" {
 			stopCause = cause
-		} else if deadlinePassed(r.Deadline, now2) {
+		} else if deadlinePassed(HardDeadlineOf(*r), now2) {
 			stopCause = CauseWallClockExceeded
 		}
 		if stopCause != "" {
@@ -1229,23 +1295,41 @@ func (s *Service) finalizeStopped(ctx context.Context, r *Run, lease Lease, caus
 	// 退出由租约 TTL 兜底——独占性优先，可用性损失由 TTL 界。
 	select {
 	case res := <-executorDone:
-		s.auditLateResult(ctx, r.RunID, r.Generation, res, "after_stop")
-		_ = s.leases.Release(ctx, lease.LeaseID)
+		if errors.Is(res.err, ErrExecutionUnconfirmed) {
+			s.persistCancelUnconfirmed(ctx, r)
+			break
+		}
+		if s.auditLateResult(ctx, r.RunID, r.Generation, res, "after_stop") {
+			_ = s.leases.Release(ctx, lease.LeaseID)
+		}
 	case <-time.After(s.stopGrace):
-		go func() {
-			s.awaitLateResult(r.RunID, r.Generation, executorDone)
-			rctx, rcancel := s.cleanupContext()
-			defer rcancel()
-			_ = s.leases.Release(rctx, lease.LeaseID)
-		}()
+		s.persistCancelUnconfirmed(ctx, r)
+		if executorDone != nil {
+			go func() {
+				if s.awaitLateResult(r.RunID, r.Generation, executorDone) {
+					rctx, rcancel := s.cleanupContext()
+					defer rcancel()
+					_ = s.leases.Release(rctx, lease.LeaseID)
+				}
+			}()
+		}
 	}
 	_ = s.missions.SetReadyFromRunning(ctx, r.MissionID, "run_canceled")
 	return nil
 }
 
+func (s *Service) persistCancelUnconfirmed(ctx context.Context, r *Run) {
+	r.ErrorText = "取消未确认——执行结果未知；工作区租约保持至真实退出或 TTL"
+	_ = s.store.UpdateRun(ctx, *r, nil)
+	s.saveTerminalCkpt(ctx, r)
+}
+
 // auditLateResult 迟到结果审计事件（事件追加——不重写终态行；写失败 best-effort
 // ——审计面无回报方，不影响已落的停止事实）。
-func (s *Service) auditLateResult(ctx context.Context, runID string, generation int, res execResult, phase string) {
+func (s *Service) auditLateResult(ctx context.Context, runID string, generation int, res execResult, phase string) bool {
+	if errors.Is(res.err, ErrExecutionUnconfirmed) {
+		return false
+	}
 	outcome, preview := "ok", res.block
 	if res.err != nil {
 		outcome, preview = "error", res.err.Error()
@@ -1257,15 +1341,20 @@ func (s *Service) auditLateResult(ctx context.Context, runID string, generation 
 			"generation": generation, "published": false, "phase": phase,
 		},
 	}})
+	if current, ok, err := s.store.RunByID(ctx, runID); err == nil && ok && strings.Contains(current.ErrorText, "取消未确认") {
+		current.ErrorText = "迟到结果已确认（仅审计）"
+		_ = s.store.UpdateRun(ctx, current, nil)
+	}
+	return true
 }
 
 // awaitLateResult 宽限后的后台等待审计（每个被放弃的执行器一个 goroutine——
 // 有界于被放弃执行数；进程退出即消亡，重启后无进程内迟到源）。
-func (s *Service) awaitLateResult(runID string, generation int, executorDone <-chan execResult) {
+func (s *Service) awaitLateResult(runID string, generation int, executorDone <-chan execResult) bool {
 	res := <-executorDone
 	ctx, cancel := s.cleanupContext()
 	defer cancel()
-	s.auditLateResult(ctx, runID, generation, res, "after_stop")
+	return s.auditLateResult(ctx, runID, generation, res, "after_stop")
 }
 
 // ResolveRun 核验处置（0.6.7 / ADR-0030 决策 3——禁止盲目重跑的兑现）：

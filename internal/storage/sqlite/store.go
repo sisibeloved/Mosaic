@@ -6006,7 +6006,7 @@ INSERT INTO run_events (run_id, event_type, payload, occurred_at) VALUES (?, ?, 
 // UpdateRunTerminal 终态写入 + **写锁后**停止裁决（四审 #6 + 五审 #4/#5 +
 // 既有 P1）：identityWriteTx 取得写锁后在事务内核对——
 //
-//	a) 行上 deadline 已过（nowFn 锁后取值——等待写锁期间期限越过）；
+//	a) 合同 deadline 或 started_at 派生的 Runtime 默认有效期限已过（锁后取值）；
 //	b) Mission 持久停止意图（paused/canceling——人工暂停/取消已生效，存储层
 //	   可读的事实，不依赖进程内注册表时序）。
 //
@@ -6017,10 +6017,10 @@ INSERT INTO run_events (run_id, event_type, payload, occurred_at) VALUES (?, ?, 
 func (s *Store) UpdateRunTerminal(ctx context.Context, r missionrun.Run, events []missionrun.Event, nowFn func() string) (missionrun.Run, error) {
 	err := s.identityWriteTx(ctx, func(q identityExec) error {
 		overrideCause := ""
-		if r.Deadline != "" {
+		if effectiveDeadline := missionrun.HardDeadlineOf(r); effectiveDeadline != "" {
 			nowRFC := nowFn() // 锁后取值（等待窗口内的期限越过在此判定）
 			nowT, perr := time.Parse(time.RFC3339Nano, nowRFC)
-			dl, derr := time.Parse(time.RFC3339Nano, r.Deadline)
+			dl, derr := time.Parse(time.RFC3339Nano, effectiveDeadline)
 			if perr == nil && derr == nil && !nowT.Before(dl) {
 				overrideCause = missionrun.CauseWallClockExceeded
 			}
@@ -6247,7 +6247,7 @@ func (s *Store) ListExpiredRunning(ctx context.Context, now string) ([]missionru
 		return nil, fmt.Errorf("sqlite: list expired running (now): %w", err)
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT `+runScanColumns+` FROM runs
- WHERE state = 'running' AND deadline != ''`)
+ WHERE state = 'running'`)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list expired running: %w", err)
 	}
@@ -6258,7 +6258,7 @@ func (s *Store) ListExpiredRunning(ctx context.Context, now string) ([]missionru
 		if err != nil {
 			return nil, err
 		}
-		dT, perr := time.Parse(time.RFC3339Nano, r.Deadline)
+		dT, perr := time.Parse(time.RFC3339Nano, missionrun.HardDeadlineOf(r))
 		if perr != nil || !dT.Before(nowT) {
 			continue
 		}

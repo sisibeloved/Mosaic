@@ -22,10 +22,11 @@ import (
 // ---- Execer 捕获装置 ----
 
 type capturedCall struct {
-	argv  []string
-	env   []string
-	dir   string
-	stdin string
+	argv     []string
+	env      []string
+	dir      string
+	stdin    string
+	deadline time.Time
 }
 
 type fakeExecer struct {
@@ -40,7 +41,8 @@ type fakeExecer struct {
 func (f *fakeExecer) Exec(ctx context.Context, argv []string, env []string, dir string, stdin string) (string, int, error) {
 	f.mu.Lock()
 	idx := len(f.calls)
-	f.calls = append(f.calls, capturedCall{argv: append([]string(nil), argv...), env: env, dir: dir, stdin: stdin})
+	deadline, _ := ctx.Deadline()
+	f.calls = append(f.calls, capturedCall{argv: append([]string(nil), argv...), env: env, dir: dir, stdin: stdin, deadline: deadline})
 	f.mu.Unlock()
 	if f.block {
 		<-ctx.Done()
@@ -597,5 +599,55 @@ func TestEnvDisablesAutoUpdate(t *testing.T) {
 		if !strings.Contains(joined, key) {
 			t.Fatalf("env 缺 %s：%v", key, env)
 		}
+	}
+}
+
+func TestCorrectiveRetryReusesCallerDeadline(t *testing.T) {
+	intentJSON := `{"action":"silent","public_rationale":"ok"}`
+	exec := &fakeExecer{outputs: []string{
+		kimiStream(t, "2.7.2", "not json", "sess_budget"),
+		kimiStream(t, "2.7.2", intentJSON, "sess_budget"),
+	}}
+	adapter := New(Config{KimiPath: "/x/kimi", Execer: exec, Timeout: 30 * time.Second})
+	sess, _ := adapter.Boot(context.Background(), agent.Profile{ProfileID: "p-budget", Adapter: "kimi"})
+	defer sess.Close()
+	deadline := time.Now().Add(90 * time.Second).Truncate(time.Second)
+	h, err := sess.Run(context.Background(), agent.Task{
+		TaskID: "t-budget", Kind: agent.KindEvaluateIntent,
+		Deadline: deadline, BudgetSource: agent.BudgetSourceMissionContract,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Result(); err != nil {
+		t.Fatalf("矫正重试应成功: %v", err)
+	}
+	if len(exec.calls) != 2 || !exec.calls[0].deadline.Equal(deadline) || !exec.calls[1].deadline.Equal(deadline) {
+		t.Fatalf("首段/矫正必须共享调用方绝对期限: %+v", exec.calls)
+	}
+}
+
+func TestGeneratePromptUsesCallerBudget(t *testing.T) {
+	exec := &fakeExecer{outputs: []string{kimiStream(t, "2.7.2", `{"body":"done","declared_relations":[]}`, "sess_prompt")}}
+	adapter := New(Config{KimiPath: "/x/kimi", Execer: exec, Timeout: 30 * time.Second})
+	sess, _ := adapter.Boot(context.Background(), agent.Profile{ProfileID: "p-prompt", Adapter: "kimi"})
+	defer sess.Close()
+	deadline := time.Now().Add(600 * time.Second).Truncate(time.Second)
+	h, err := sess.Run(context.Background(), agent.Task{
+		TaskID: "t-prompt", Kind: agent.KindGenerate,
+		Deadline: deadline, BudgetSource: agent.BudgetSourceRoomSetting,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Result(); err != nil {
+		t.Fatal(err)
+	}
+	prompt := exec.calls[0].stdin
+	if !strings.Contains(prompt, deadline.UTC().Format(time.RFC3339)) || !strings.Contains(prompt, agent.BudgetSourceRoomSetting) {
+		t.Fatalf("提示词须含实际绝对期限和来源: %q", prompt)
+	}
+	if strings.Contains(prompt, "about 2 minutes") {
+		t.Fatalf("明确期限时不得使用旧提示: %q", prompt)
 	}
 }

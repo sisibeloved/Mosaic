@@ -149,6 +149,7 @@ func (e *Engine) runClosure(ctx context.Context, roomID, proposedEventID string)
 			RoomID:        roomID,
 			ThreadID:      pp.ThreadID,
 			Epoch:         pp.ClosureID,
+			Purpose:       agent.PurposeRoomChat,
 			Context:       taskContext,
 		})
 		if err != nil {

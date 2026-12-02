@@ -161,6 +161,7 @@ export function TasksTab({
     .filter((t) => t.status === "dismissed")
     .slice(-SECTION_CAP)
     .reverse();
+  const backgroundRuns = runs.filter((r) => !r.task_id).slice(-SECTION_CAP).reverse();
 
   return (
     <div className="py-1">
@@ -352,6 +353,58 @@ export function TasksTab({
                 </div>
               </li>
             ))}
+          </ul>
+        </>
+      )}
+
+      {backgroundRuns.length > 0 && (
+        <>
+          <h3 className="px-3 pb-1 pt-3 text-xs font-medium text-dim">后台执行（{backgroundRuns.length}）</h3>
+          <ul className="divide-y divide-border">
+            {backgroundRuns.map((run) => {
+              const active = run.status === "running" || run.status === "requested";
+              return (
+                <li key={run.run_id} className="px-3 py-2 text-xs">
+                  <div className="flex items-center gap-2">
+                    <Avatar participantID={run.assignee} displayName={displayNameOf(participants, run.assignee)} size={20} />
+                    <span className="font-medium text-text">{displayNameOf(participants, run.assignee)}</span>
+                    <RunChip run={run} onJumpToEvent={onJumpToEvent} />
+                    {active && (
+                      <button
+                        type="button"
+                        onClick={() => { setCanceling(run); setCancelReason(""); }}
+                        className="ml-auto rounded-lg px-2.5 py-1 text-[11px] text-dim hover:bg-[color-mix(in_srgb,var(--danger)_12%,transparent)] hover:text-danger"
+                      >
+                        取消
+                      </button>
+                    )}
+                  </div>
+                  <p className="mt-1 text-dim" title={run.instruction}>{run.instruction}</p>
+                  {canceling?.run_id === run.run_id && (
+                    <div className="mt-1.5 flex items-center gap-1.5">
+                      <input
+                        autoFocus
+                        value={cancelReason}
+                        onChange={(e) => setCancelReason(e.target.value)}
+                        placeholder="取消理由（必填，留痕）"
+                        className="min-w-0 flex-1 rounded-lg border border-border bg-surface-2 px-2 py-1 text-[11px] outline-none focus:border-accent"
+                      />
+                      <button
+                        type="button"
+                        disabled={!cancelReason.trim() || cancelReason.length > 280}
+                        onClick={() => { onCancelRun(run.run_id, cancelReason.trim()); setCanceling(null); }}
+                        className="rounded-lg bg-danger px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-40"
+                      >
+                        确认取消
+                      </button>
+                      <button type="button" onClick={() => setCanceling(null)} className="rounded-lg px-2 py-1 text-[11px] text-dim">
+                        放弃
+                      </button>
+                    </div>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         </>
       )}

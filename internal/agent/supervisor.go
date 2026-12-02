@@ -20,19 +20,41 @@ func sessionKey(profileID, roomID string) string {
 	return profileID + sessionKeySep + roomID
 }
 
+type SupervisorOption func(*Supervisor)
+
+func WithWatchdogPolicy(policy WatchdogPolicy) SupervisorOption {
+	return func(s *Supervisor) { s.watchdogPolicy = policy }
+}
+
+func WithExecutionStatusSink(sink func(Task, ExecutionStatus)) SupervisorOption {
+	return func(s *Supervisor) { s.statusSink = sink }
+}
+
 // Supervisor 管理适配器注册与逻辑 Session 的生命周期（M0 最小实现）。
 // v1 演进点（RFC-0002 v0.5）：会话驱动权 lease + fencing token、进程树资源限额。
 type Supervisor struct {
-	mu       sync.Mutex
-	adapters map[string]Adapter
-	sessions map[string]Session // key: profile_id 或 profile_id\x00room_id（M4-4 按房间独立映射）
+	mu             sync.Mutex
+	adapters       map[string]Adapter
+	sessions       map[string]Session // key: profile_id 或 profile_id\x00room_id（M4-4 按房间独立映射）
+	watchdogPolicy WatchdogPolicy
+	statusSink     func(Task, ExecutionStatus)
 }
 
-func NewSupervisor() *Supervisor {
-	return &Supervisor{
-		adapters: make(map[string]Adapter),
-		sessions: make(map[string]Session),
+func NewSupervisor(opts ...SupervisorOption) *Supervisor {
+	s := &Supervisor{
+		adapters: make(map[string]Adapter), sessions: make(map[string]Session),
+		watchdogPolicy: DefaultWatchdogPolicy(),
 	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
+}
+
+func (s *Supervisor) SetExecutionStatusSink(sink func(Task, ExecutionStatus)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.statusSink = sink
 }
 
 // Register 登记适配器；重名拒绝。
@@ -75,6 +97,18 @@ func (s *Supervisor) RegisterFor(profileKey string, a Adapter) error {
 // （见 TestSupervisorBootsSessionOnceConcurrent）。真实适配器引入后如 Boot 变慢，
 // 演进为 per-key once + 租约（RFC-0002 v0.5 fencing 演进项）。
 func (s *Supervisor) Submit(ctx context.Context, profile Profile, task Task) (Handle, error) {
+	task = PrepareTaskBudget(ctx, task, 0)
+	execCtx := ctx
+	cancel := context.CancelFunc(func() {})
+	if !task.Deadline.IsZero() {
+		execCtx, cancel = context.WithDeadline(ctx, task.Deadline)
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			cancel()
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -95,11 +129,23 @@ func (s *Supervisor) Submit(ctx context.Context, profile Profile, task Task) (Ha
 				return nil, err
 			}
 		}
-		return session.Run(ctx, task)
+		if err := execCtx.Err(); err != nil {
+			return nil, err
+		}
+		h, err := session.Run(execCtx, task)
+		if err != nil {
+			return nil, err
+		}
+		handedOff = true
+		return s.supervise(execCtx, task, h, cancel), nil
 	}
-	session, err := adapter.Boot(ctx, profile)
+	session, err := adapter.Boot(execCtx, profile)
 	if err != nil {
 		return nil, fmt.Errorf("agent: boot %s: %w", profile.Adapter, err)
+	}
+	if err := execCtx.Err(); err != nil {
+		session.Close()
+		return nil, err
 	}
 	s.sessions[key] = session
 	// 八审 #2：Boot 完成后、任务送入 Session.Run 之前复核（Boot 期间撤权的
@@ -109,7 +155,22 @@ func (s *Supervisor) Submit(ctx context.Context, profile Profile, task Task) (Ha
 			return nil, err
 		}
 	}
-	return session.Run(ctx, task)
+	if err := execCtx.Err(); err != nil {
+		return nil, err
+	}
+	h, err := session.Run(execCtx, task)
+	if err != nil {
+		return nil, err
+	}
+	handedOff = true
+	return s.supervise(execCtx, task, h, cancel), nil
+}
+
+func (s *Supervisor) supervise(ctx context.Context, task Task, handle Handle, cancel context.CancelFunc) Handle {
+	if task.Deadline.IsZero() {
+		return handle
+	}
+	return newSupervisedHandle(ctx, task, handle, s.watchdogPolicy, s.statusSink, cancel)
 }
 
 // CapableOf 查询 Profile 解析到的适配器是否具备某能力（与 Submit 同一解析
