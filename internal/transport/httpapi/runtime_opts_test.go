@@ -1,6 +1,4 @@
-// v1.48 运行参数端点 UT：PUT 更新（模型/强度校验与清除）+ GET 模型候选
-// （codex 五档静态空候选；kimi 实查路径的解析在 harness 包 UT 覆盖——
-// miniRunner 场景此处只验端点接线）。
+// 运行参数端点 UT：生成/评估四字段更新、旧请求兼容、能力校验 + GET 候选。
 package httpapi
 
 import (
@@ -45,50 +43,93 @@ func runtimeTestServer(t *testing.T) (*httptest.Server, string) {
 func TestRuntimeUpdateEndpoint(t *testing.T) {
 	ts, id := runtimeTestServer(t)
 
-	put := func(target, body string) int {
+	put := func(target, body string) (int, map[string]any) {
 		req, _ := http.NewRequest(http.MethodPut, target, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := (&http.Client{}).Do(req)
 		if err != nil {
 			t.Fatalf("put: %v", err)
 		}
-		resp.Body.Close()
-		return resp.StatusCode
+		defer resp.Body.Close()
+		var doc map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&doc)
+		return resp.StatusCode, doc
 	}
 	base := ts.URL + "/v1/harness/executables/" + url.PathEscape(id)
 
-	// 合法更新
-	if code := put(base, `{"model":"gpt-5.6-sol","reasoning_effort":"xhigh"}`); code != http.StatusOK {
-		t.Fatalf("合法更新 = %d", code)
+	code, response := put(base, `{"model":"gpt-5.6-sol","reasoning_effort":"xhigh","eval_model":"mini-x","eval_reasoning_effort":"low"}`)
+	if code != http.StatusOK || response["eval_model"] != "mini-x" || response["eval_reasoning_effort"] != "low" {
+		t.Fatalf("四字段更新应返回服务端快照：code=%d response=%v", code, response)
 	}
-	// 非法档位 → 400
-	if code := put(base, `{"model":"m","reasoning_effort":"ultra"}`); code != http.StatusBadRequest {
-		t.Fatalf("非法档位 = %d", code)
-	}
-	// 未知字段 → 400（严格解码纪律）
-	if code := put(base, `{"model":"m","reasoning_effort":"","extra":1}`); code != http.StatusBadRequest {
-		t.Fatalf("未知字段 = %d", code)
-	}
-	// 清除覆盖 → 200
-	if code := put(base, `{"model":"","reasoning_effort":""}`); code != http.StatusOK {
-		t.Fatalf("清除 = %d", code)
-	}
-	// 不存在 → 404
-	if code := put(ts.URL+"/v1/harness/executables/nope", `{}`); code != http.StatusNotFound {
-		t.Fatalf("不存在 = %d", code)
-	}
-	// 列表透出当前值（更新 → 列表）
-	if code := put(base, `{"model":"gpt-5.6-sol","reasoning_effort":"high"}`); code != http.StatusOK {
+	code, _ = put(base, `{"model":"next-model","reasoning_effort":"high"}`)
+	if code != http.StatusOK {
 		t.Fatal(code)
 	}
-	list, _ := http.Get(ts.URL + "/v1/harness/executables")
+	listValues := func() harness.Executable {
+		list, err := http.Get(ts.URL + "/v1/harness/executables")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer list.Body.Close()
+		var doc struct {
+			Executables []harness.Executable `json:"executables"`
+		}
+		if err := json.NewDecoder(list.Body).Decode(&doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc.Executables[0]
+	}
+	if got := listValues(); got.Model != "next-model" || got.ReasoningEffort != "high" || got.EvalModel != "mini-x" || got.EvalReasoningEffort != "low" {
+		t.Fatalf("旧请求应更新主字段并保留评估字段: %+v", got)
+	}
+	if code, _ := put(base, `{"model":"m","reasoning_effort":"max"}`); code != http.StatusBadRequest {
+		t.Fatalf("非法档位 = %d", code)
+	}
+	if code, _ := put(base, `{"model":"m","reasoning_effort":"","extra":1}`); code != http.StatusBadRequest {
+		t.Fatalf("未知字段 = %d", code)
+	}
+	if code, _ := put(base, `{"model":"","reasoning_effort":"","eval_model":"","eval_reasoning_effort":""}`); code != http.StatusOK {
+		t.Fatalf("显式清除 = %d", code)
+	}
+	if got := listValues(); got.Model != "" || got.ReasoningEffort != "" || got.EvalModel != "" || got.EvalReasoningEffort != "" {
+		t.Fatalf("显式空串应清除全部覆盖: %+v", got)
+	}
+	if code, _ := put(ts.URL+"/v1/harness/executables/nope", `{}`); code != http.StatusNotFound {
+		t.Fatalf("不存在 = %d", code)
+	}
+}
+
+func TestRuntimeUpdateRejectsUnsupportedEffort(t *testing.T) {
+	ts, _ := newHarnessTestServer(t)
+	resp, err := http.Post(ts.URL+"/v1/harness/executables", "application/json",
+		strings.NewReader(`{"adapter":"zcode","runtime":"native","path":"/opt/tools/zcode"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	list, err := http.Get(ts.URL + "/v1/harness/executables")
+	if err != nil {
+		t.Fatal(err)
+	}
 	var doc struct {
 		Executables []harness.Executable `json:"executables"`
 	}
-	_ = json.NewDecoder(list.Body).Decode(&doc)
+	if err := json.NewDecoder(list.Body).Decode(&doc); err != nil {
+		list.Body.Close()
+		t.Fatal(err)
+	}
 	list.Body.Close()
-	if doc.Executables[0].Model != "gpt-5.6-sol" || doc.Executables[0].ReasoningEffort != "high" {
-		t.Fatalf("列表应透出运行参数: %+v", doc.Executables[0])
+	id := doc.Executables[0].ID
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/v1/harness/executables/"+url.PathEscape(id),
+		strings.NewReader(`{"model":"","reasoning_effort":"low"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = (&http.Client{}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("不支持强度面的 adapter 应返回 400：%d", resp.StatusCode)
 	}
 }
 

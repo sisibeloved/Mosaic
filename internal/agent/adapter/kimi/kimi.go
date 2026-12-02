@@ -338,10 +338,7 @@ func (s *session) execer() Execer {
 // runtimeArgs 运行参数（v1.48 设置面）：模型覆盖（-m）。评估任务优先级
 // EvalModel > Model > CLI 默认（评估降档不被主模型覆盖吞掉）。
 func (s *session) runtimeArgs(task agent.Task) []string {
-	model := s.adapter.cfg.Model
-	if task.Kind == agent.KindEvaluateIntent && s.adapter.cfg.EvalModel != "" {
-		model = s.adapter.cfg.EvalModel
-	}
+	model := agent.ModelForTask(task.Kind, s.adapter.cfg.Model, s.adapter.cfg.EvalModel)
 	if model != "" {
 		return []string{"-m", model}
 	}

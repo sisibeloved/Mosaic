@@ -31,7 +31,10 @@ func TestRebindSingleCandidateKeepsIdentity(t *testing.T) {
 	if err := reg.SetEnabled(first.ID, true); err != nil {
 		t.Fatalf("enable: %v", err)
 	}
-	if err := reg.UpdateRuntime(first.ID, "gpt-5-codex", "medium"); err != nil {
+	evalModel, evalEffort := "mini-x", "low"
+	if _, err := reg.UpdateRuntime(first.ID, RuntimePatch{
+		Model: "gpt-5-codex", ReasoningEffort: "medium", EvalModel: &evalModel, EvalReasoningEffort: &evalEffort,
+	}); err != nil {
 		t.Fatalf("runtime: %v", err)
 	}
 	oldBot := first.BotIDOf()
@@ -50,7 +53,7 @@ func TestRebindSingleCandidateKeepsIdentity(t *testing.T) {
 	if n.BotIDOf() != oldBot {
 		t.Fatalf("稳定身份应延续: old=%s new=%s", oldBot, n.BotIDOf())
 	}
-	if !n.Enabled || n.Model != "gpt-5-codex" || n.ReasoningEffort != "medium" {
+	if !n.Enabled || n.Model != "gpt-5-codex" || n.ReasoningEffort != "medium" || n.EvalModel != "mini-x" || n.EvalReasoningEffort != "low" {
 		t.Fatalf("用户意图（启用/模型覆盖）应迁移: %+v", n)
 	}
 	if notes := reg.DrainNotes(); len(notes) == 0 {

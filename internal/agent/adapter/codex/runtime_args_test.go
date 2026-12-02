@@ -103,3 +103,25 @@ func TestRuntimeNoOverrideNoArgsCodex(t *testing.T) {
 		t.Fatalf("无覆盖不得注入（尊重 CLI 配置默认）: %v", exec.calls[0].argv)
 	}
 }
+
+func TestRuntimeEvaluationOverridesAllKindsCodex(t *testing.T) {
+	s := &session{adapter: New(Config{
+		Model: "main-model", EvalModel: "eval-model",
+		ReasoningEffort: "xhigh", EvalReasoningEffort: "low",
+	})}
+	for _, tc := range []struct {
+		kind          agent.TaskKind
+		model, effort string
+	}{
+		{kind: agent.KindEvaluateClosure, model: "eval-model", effort: "low"},
+		{kind: agent.KindReviewMemory, model: "eval-model", effort: "low"},
+		{kind: agent.KindGenerate, model: "main-model", effort: "xhigh"},
+		{kind: agent.KindSummarize, model: "main-model", effort: "xhigh"},
+		{kind: agent.KindReplyOrPass, model: "main-model", effort: "xhigh"},
+	} {
+		argv := s.runtimeArgs(agent.Task{Kind: tc.kind})
+		if !contains(argv, tc.model) || !contains(argv, "model_reasoning_effort="+tc.effort) {
+			t.Fatalf("%s 应使用模型 %s、强度 %s：%v", tc.kind, tc.model, tc.effort, argv)
+		}
+	}
+}

@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- codex 超时误报为空输出修复（负责人反馈实证 2026-12-02，最新房间意图评估 180s 无任何助手事件）：生产执行器把被杀进程以退出码返回，适配器却丢弃退出码并继续检查消息数，最终误报"无 agent_message 输出"。现保留退出码并统一分流：任务期限耗尽且父上下文存活 → 明确报任务超时；父取消/主动取消 → 保持 `ErrStale`；流内 `turn.failed` 富错误优先；无富错误的非零退出显示退出码；只有正常退出且无消息才保留原空输出诊断。超时不自动重试，避免整波等待翻倍。
 - kimi 生成超时误报修复 + 五家生成指令硬预算条款（负责人反馈实证 2026-11-21，资产配置研究型话题——用户点名查数据，各席均进入多步搜索）：研究型 `generate` 进入多步工具循环（失败轮 3 步 17 次 WebSearch/FetchURL 共 65s），再叠加一步 LLM 请求 114s 无响应，180s 适配器时限被击穿；而 kimi 适配器把超时与取消同报 `ErrStale`，日志只见 "stale grant"——围栏失配的假象掩盖真实死因。**超时/取消分流**：父 ctx 存活而任务 ctx 超时 → 如实报 "任务超时"（含时限与处置提示），`ErrStale` 只留给取消后的迟到拒绝（RFC-0002 §3.1.6；首段与矫正重试同口径）。同版本（CLI 2.7.2）同日另一轮 3 步 11 次搜索 97s 成功——非 CLI 版本确定性回归。并给五家 `generateInstruction` 同步加**硬预算条款**（措辞同源）：明示本轮约 2 分钟含工具调用的墙钟预算、控制调用次数、超预算以既有知识作答——不禁工具（房间协议本就期望轮内干活），只约束无界研究。
 - zcode 桌面面提示词上限修复（同日）：`desktopPromptCap`（30000B，按 Windows CreateProcess 32KiB 命令行边界校准）此前不分宿主 OS 一律生效——讨论变长后 darwin 上 36722B 的刺激直接 fail fast（darwin ARG_MAX 1MiB 远未触界），整席哑火。降限条件加宿主 OS 守卫：仅 Windows 生效，darwin/linux 桌面面与 CLI 面同边界（默认 100KiB）。
 - mcode 退出码诊断保序（同日）：`ParseStream` 里流尾 `exec.completed` 的泛化 `status=failed` 不再覆盖同流更早的 `turn.failed`/`exec.failed` 富错误。当日退出码 4 在 Mosaic 侧只见泛化状态（真因经 mcode 自身可观测日志定位为模型流在 HTTP 200 后停滞，上游瞬态）；原始流未留痕、无法复核当时是否曾有富错误——属防御性保序，使同类失败的真因不再被吞。
@@ -15,6 +16,7 @@
 
 ### Added
 
+- **内部评估模型与推理强度通用覆盖**：`agent` 端口层统一任务分类和优先级（`observe/evaluate_intent/evaluate_closure/memory_review` 使用 `EvalModel/EvalReasoningEffort`，空值回退主配置；`generate/summarize/reply_or_pass` 保持主配置），五家适配器不再各自特判。Codex（`model_reasoning_effort`）、MiniMax（`--effort`）、Claude（`--effort`）接原生强度面；Kimi/ZCode 明确不支持并在写入时拒绝非空配置。设置页与 OpenAPI 提供生成/评估两组参数：Codex/Claude 固定候选，MiniMax 模型动态档位自由输入并由 CLI 校验。评估字段兼容旧客户端——省略保留、显式空串清除；扫描与身份重绑保留全部覆盖。
 - **zcode 独立登录档：OAuth 账号 provider 接入**（负责人反馈实证 2026-11-23/24）：Mosaic 独立驱动的 ZCode 内核此前只能走个人 provider（API Key）——账号 provider 在独立模式要求凭据库内有账号绑定条目（仅内核的独立登录流程写入），且桌面版凭据以系统钥匙串加密，独立内核加载不了 keyring 原生模块（只在 Electron asar 内）。按内核官方无头方案另立一份登录态（`Config.StandaloneDir` → `~/.mosaic/zcode-standalone`；凭据以受管密钥文件加密，不入数据目录与备份面）：任务进程经 `ZCODE_CREDENTIALS_FILE`/`ZCODE_CREDENTIAL_SECRET_FILE` 指向该档；个人清单未列的模型在"已登录的账号 provider 唯一"时把默认模型选择指向它（个人规则不动；多个则显式报错；档内无登录态则行为与此前逐字一致）。登录入口在设置页——Agent 实例的 zcode 行"账号登录"块（仅 zcode 且可登录的实例呈现）：状态（已登录账号/默认模型）、"登录 BigModel / Z.AI 账号"、重新登录。流程同更新任务：`POST /v1/harness/executables/{id}/account-login` 异步受理，`GET …/account-login/stream` SSE 推送授权链接与终态，`GET …/account-login` 查状态；链接到达即请桌面壳调系统浏览器（服务端形态给按钮与复制链接），内核授权窗口 5 分钟、超时为 failed 终态。登录任务以任务进程同一驱动面执行内核 `login <family> --no-browser`（zcode 适配器 `AccountLoginService`——按实例单飞、事件重放；流式读取输出，授权链接先于进程结束送达）。真机对照同窗口：API Key 通道 GLM-5.4 17 次全被 529 拒绝；账号通道意图评估 14s、发言 17s 零重试。桌面版凭据（`~/.zcode/v2/credentials.json`）不被读写。已知面：内核登录流程会在 `~/.zcode/v2/provider_config.json` 追加 `defaultModelSelection`（内核既有行为，个人规则不变）；令牌有效期与续期未验证；WSL 面未接线。
 
 ## [0.7.9] - 2026-11-14

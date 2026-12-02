@@ -45,7 +45,7 @@ func TestCodexRealEvaluateIntent_IT(t *testing.T) {
 	if !loggedIn(t, codexPath) {
 		t.Skip("codex 未登录：真实调用无法进行（登录门控语义见 harness IT）")
 	}
-	adapter := New(Config{CodexPath: codexPath, Timeout: 180 * time.Second})
+	adapter := New(Config{CodexPath: codexPath, Timeout: 180 * time.Second, ReasoningEffort: "high", EvalReasoningEffort: "low"})
 	ctx := context.Background()
 	session, err := adapter.Boot(ctx, agent.Profile{ProfileID: "p-it", Adapter: "codex"})
 	if err != nil {
@@ -135,7 +135,7 @@ func TestCodexRealGeneratePublishable_IT(t *testing.T) {
 	if !loggedIn(t, codexPath) {
 		t.Skip("codex 未登录")
 	}
-	adapter := New(Config{CodexPath: codexPath, Timeout: 180 * time.Second})
+	adapter := New(Config{CodexPath: codexPath, Timeout: 180 * time.Second, ReasoningEffort: "low"})
 	session, _ := adapter.Boot(context.Background(), agent.Profile{ProfileID: "p-it3", Adapter: "codex"})
 	defer session.Close()
 	h, err := session.Run(context.Background(), agent.Task{

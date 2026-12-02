@@ -84,3 +84,21 @@ func hasEnv(env []string, prefix string) bool {
 	}
 	return false
 }
+
+func TestRuntimeEvaluationModelAllKindsZcode(t *testing.T) {
+	s := &session{adapter: New(Config{Model: "main-model", EvalModel: "eval-model"})}
+	for _, tc := range []struct {
+		kind  agent.TaskKind
+		model string
+	}{
+		{kind: agent.KindEvaluateClosure, model: "eval-model"},
+		{kind: agent.KindReviewMemory, model: "eval-model"},
+		{kind: agent.KindGenerate, model: "main-model"},
+		{kind: agent.KindSummarize, model: "main-model"},
+		{kind: agent.KindReplyOrPass, model: "main-model"},
+	} {
+		if got := s.effectiveModel(agent.Task{Kind: tc.kind}); got != tc.model {
+			t.Fatalf("%s 应使用模型 %s，实际 %s", tc.kind, tc.model, got)
+		}
+	}
+}

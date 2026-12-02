@@ -946,15 +946,20 @@ export const api = {
       method: "POST",
     });
   },
-  /** v1.48 运行参数：模型覆盖与思考强度（全量替换；空串 = 清除回 CLI 默认）。 */
-  updateExecutable(id: string, model: string, reasoningEffort: string): Promise<{ status: string }> {
+  /** 生成与内部评估运行参数：主字段全量替换；评估字段空串清除。 */
+  updateExecutable(id: string, model: string, reasoningEffort: string, evalModel: string, evalReasoningEffort: string): Promise<{ status: string }> {
     return request(`/v1/harness/executables/${encodeURIComponent(id)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model, reasoning_effort: reasoningEffort }),
+      body: JSON.stringify({
+        model,
+        reasoning_effort: reasoningEffort,
+        eval_model: evalModel,
+        eval_reasoning_effort: evalReasoningEffort,
+      }),
     });
   },
-  /** v1.48 模型候选与强度档位（kimi 实查；codex 五档强度；mcode 空面）。 */
+  /** 模型候选与强度能力面（固定下拉或模型动态自由输入）。 */
   executableModels(id: string): Promise<RuntimeOptions> {
     return request(`/v1/harness/executables/${encodeURIComponent(id)}/models`);
   },

@@ -1,19 +1,58 @@
-// Agent 实例运行参数编辑器（v1.48：模型覆盖与思考强度；v1.49 确定量默认值）：
-// 设置页实例行展开。模型候选：kimi 为 CLI 实查（provider list --json，动态）；
-// codex/mcode/zcode/claude 无官方列表命令（空候选+自由输入；zcode 覆盖由适配器侧
-// provider 配置 overlay 生效，无 --model flag——claude/codex/mcode 走原生 flag）。
-// 强度档位：仅 codex（五档）。
-// 默认值（v1.49）：不覆盖时的 CLI 默认是确定量——读 CLI 配置文件，缺失回退
-// 官方文档/出厂默认，行内直接展示"CLI 当前默认"。保存 = PUT 全量替换
-//（空 = 清除覆盖回 CLI 默认）；座位 ≤10s resync 生效。
+// Agent 实例运行参数编辑器：生成与内部评估两组模型/思考强度。
+// 模型候选：kimi 为 CLI 实查；其余自由输入（zcode 由适配器 provider overlay 生效）。
+// Codex/Claude 强度为固定候选；MiniMax 为模型动态档位，自由输入并由 CLI 校验；
+// Kimi/ZCode 无通用强度面。主字段空串清除；评估字段空串清除并回退主配置。
+// 保存后座位 ≤10s resync 生效。
 import { useEffect, useState } from "react";
 import { api, type Executable, type RuntimeOptions } from "../api/client";
+
+function EffortField({ label, value, onChange, opts, emptyHint }: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  opts: RuntimeOptions | null;
+  emptyHint: string;
+}) {
+  if (!opts) return null;
+  if (opts.effort_levels.length > 0) {
+    return (
+      <label className="flex flex-col gap-1 text-[11px] text-faint">
+        {label}
+        <select
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          className="rounded-lg border border-border bg-surface px-2 py-1.5 text-xs text-text outline-none focus:border-accent"
+        >
+          <option value="">{emptyHint}</option>
+          {opts.effort_levels.map((lv) => <option key={lv} value={lv}>{lv}</option>)}
+        </select>
+      </label>
+    );
+  }
+  if (opts.effort_configurable) {
+    return (
+      <label className="flex flex-col gap-1 text-[11px] text-faint">
+        {label}（由 CLI 按模型校验）
+        <input
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={emptyHint}
+          maxLength={32}
+          className="rounded-lg border border-border bg-surface px-2 py-1.5 font-mono text-xs text-text outline-none focus:border-accent"
+        />
+      </label>
+    );
+  }
+  return <p className="text-[11px] text-faint">该 CLI 无通用思考强度档位</p>;
+}
 
 export function RuntimeOptsEditor({ exe }: { exe: Executable }) {
   const [open, setOpen] = useState(false);
   const [opts, setOpts] = useState<RuntimeOptions | null>(null);
   const [model, setModel] = useState(exe.model ?? "");
   const [effort, setEffort] = useState(exe.reasoning_effort ?? "");
+  const [evalModel, setEvalModel] = useState(exe.eval_model ?? "");
+  const [evalEffort, setEvalEffort] = useState(exe.eval_reasoning_effort ?? "");
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -24,7 +63,7 @@ export function RuntimeOptsEditor({ exe }: { exe: Executable }) {
     api
       .executableModels(exe.id)
       .then(setOpts)
-      .catch(() => setOpts({ models: [], dynamic: false, effort_levels: [] }));
+      .catch(() => setOpts({ models: [], dynamic: false, effort_levels: [], effort_configurable: false }));
   }, [open, exe.id, opts]);
 
   const modelPlaceholder = opts?.default_model
@@ -56,7 +95,7 @@ export function RuntimeOptsEditor({ exe }: { exe: Executable }) {
     setError(null);
     setSaved(false);
     try {
-      await api.updateExecutable(exe.id, model.trim(), effort);
+      await api.updateExecutable(exe.id, model.trim(), effort, evalModel.trim(), evalEffort.trim());
       setSaved(true);
       setTimeout(() => setSaved(false), 2500);
     } catch (e) {
@@ -66,7 +105,8 @@ export function RuntimeOptsEditor({ exe }: { exe: Executable }) {
     }
   };
 
-  const configured = (exe.model ?? "") !== "" || (exe.reasoning_effort ?? "") !== "";
+  const configured = (exe.model ?? "") !== "" || (exe.reasoning_effort ?? "") !== "" ||
+    (exe.eval_model ?? "") !== "" || (exe.eval_reasoning_effort ?? "") !== "";
 
   return (
     <div className="w-full">
@@ -87,7 +127,7 @@ export function RuntimeOptsEditor({ exe }: { exe: Executable }) {
             <p className="rounded-lg bg-surface-3/60 px-2 py-1.5 text-[11px] text-dim">{defaultLine}</p>
           )}
           <label className="flex flex-col gap-1 text-[11px] text-faint">
-            模型{opts?.dynamic ? "（CLI 实查候选，可直接输入）" : "（自由输入，留空 = CLI 默认）"}
+            生成模型{opts?.dynamic ? "（CLI 实查候选，可直接输入）" : "（自由输入，留空 = CLI 默认）"}
             <input
               value={model}
               onChange={(e) => setModel(e.target.value)}
@@ -109,27 +149,37 @@ export function RuntimeOptsEditor({ exe }: { exe: Executable }) {
               </span>
             )}
           </label>
-          {(opts?.effort_levels?.length ?? 0) > 0 ? (
-            <label className="flex flex-col gap-1 text-[11px] text-faint">
-              思考强度{opts?.default_effort ? `（留空 = CLI 默认 ${opts.default_effort}）` : "（留空 = CLI 默认）"}
-              <select
-                value={effort}
-                onChange={(e) => setEffort(e.target.value)}
-                className="rounded-lg border border-border bg-surface px-2 py-1.5 text-xs text-text outline-none focus:border-accent"
-              >
-                <option value="">{opts?.default_effort ? `CLI 默认（${opts.default_effort}）` : "CLI 默认"}</option>
-                {opts?.effort_levels.map((lv) => (
-                  <option key={lv} value={lv}>
-                    {lv}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : (
-            <p className="text-[11px] text-faint">
-              {exe.adapter === "kimi" ? "思考内建于 Kimi 模型能力（无用户档位）" : "该 CLI 暂无思考强度档位"}
-            </p>
-          )}
+          <EffortField
+            label="生成思考强度"
+            value={effort}
+            onChange={setEffort}
+            opts={opts}
+            emptyHint={opts?.default_effort ? `CLI 默认（${opts.default_effort}）` : "CLI 默认"}
+          />
+          <div className="border-t border-border/60 pt-2 text-[11px] text-dim">内部评估（意图、收束、记忆评审；留空沿用生成配置）</div>
+          <label className="flex flex-col gap-1 text-[11px] text-faint">
+            评估模型
+            <input
+              value={evalModel}
+              onChange={(e) => setEvalModel(e.target.value)}
+              placeholder="留空 = 沿用生成模型"
+              list={`eval-models-${exe.id}`}
+              maxLength={120}
+              className="rounded-lg border border-border bg-surface px-2 py-1.5 font-mono text-xs text-text outline-none focus:border-accent"
+            />
+            <datalist id={`eval-models-${exe.id}`}>
+              {(opts?.models ?? []).map((m) => (
+                <option key={m.id} value={m.id}>{m.display_name ?? m.id}</option>
+              ))}
+            </datalist>
+          </label>
+          <EffortField
+            label="评估思考强度"
+            value={evalEffort}
+            onChange={setEvalEffort}
+            opts={opts}
+            emptyHint="沿用生成强度"
+          />
           <div className="flex items-center gap-2">
             <button
               type="button"

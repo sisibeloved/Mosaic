@@ -65,6 +65,10 @@ type Config struct {
 	// Model 模型覆盖（--model；空 = CLI 默认，尊重 settings.json 侧既有选择）。
 	// 值取 CLI 模型别名（sonnet/opus 等）或全名；CLI 侧校验，无效名任务报错。
 	Model string
+	// ReasoningEffort 主思考强度（--effort；空 = CLI 默认）。
+	ReasoningEffort string
+	// EvalReasoningEffort 内部评估任务专用强度（空 = 沿用 ReasoningEffort）。
+	EvalReasoningEffort string
 }
 
 // Execer 进程执行抽象（UT 捕获/阻塞；生产为真实 claude 子进程）。
@@ -309,14 +313,16 @@ func (s *session) execer() Execer {
 // overlay 的对应面在此直接生效）。评估任务优先级 EvalModel > Model > CLI
 // 默认（评估降档不被主模型覆盖吞掉）。
 func (s *session) runtimeArgs(task agent.Task) []string {
-	model := s.adapter.cfg.Model
-	if task.Kind == agent.KindEvaluateIntent && s.adapter.cfg.EvalModel != "" {
-		model = s.adapter.cfg.EvalModel
-	}
+	var args []string
+	model := agent.ModelForTask(task.Kind, s.adapter.cfg.Model, s.adapter.cfg.EvalModel)
 	if model != "" {
-		return []string{"--model", model}
+		args = append(args, "--model", model)
 	}
-	return nil
+	effort := agent.ReasoningEffortForTask(task.Kind, s.adapter.cfg.ReasoningEffort, s.adapter.cfg.EvalReasoningEffort)
+	if effort != "" {
+		args = append(args, "--effort", effort)
+	}
+	return args
 }
 
 // homeDir 运行面 HOME（native 用宿主家目录；WSL 用发行版内 HOME）。native 侧

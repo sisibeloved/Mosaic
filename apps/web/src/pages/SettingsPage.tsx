@@ -742,7 +742,7 @@ export function SettingsPage() {
                             {exe.enabled ? "已启用" : loginBlocked ? "未登录" : "启用"}
                           </button>
                         </div>
-                        {/* v1.48 运行参数：模型覆盖与思考强度（kimi 实查候选；codex 五档强度） */}
+                        {/* 生成与内部评估运行参数（统一模型/思考强度能力面） */}
                         <RuntimeOptsEditor exe={exe} />
                         {/* 0.4.1 版本检测与更新：npm 分发面实查最新版；claude 官方自更新；
                             kimi/zcode manual 指引（更新后版本回填注册表） */}

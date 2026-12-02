@@ -1,5 +1,4 @@
-// v1.48 运行参数 UT：模型覆盖与思考强度——注册表更新/校验/跨扫描保留 +
-// 候选面（kimi 动态实查解析、codex 五档、mcode 空面）。
+// 运行参数 UT：注册表四字段更新/校验/跨扫描保留 + 各适配器能力面与默认值。
 package harness
 
 import (
@@ -20,51 +19,74 @@ func runtimeTestRegistry(t *testing.T) *Registry {
 		{ID: "kimi_1", Adapter: "kimi", Runtime: "wsl", Distro: "d1", Path: "/home/u/.kimi-code/bin/kimi", Enabled: true},
 		{ID: "mcode_1", Adapter: "minimax", Runtime: "wsl", Distro: "d1", Path: "/home/u/.nvm/versions/node/v24/bin/mcode", Enabled: true},
 		{ID: "claude_1", Adapter: "claude", Runtime: "wsl", Distro: "d1", Path: "/home/u/.local/bin/claude", Enabled: true},
+		{ID: "zcode_1", Adapter: "zcode", Runtime: "native", Path: "/opt/zcode", Enabled: true},
 	}
 	return reg
 }
 
 func TestUpdateRuntime(t *testing.T) {
 	reg := runtimeTestRegistry(t)
-	if err := reg.UpdateRuntime("codex_1", "gpt-5.6-sol", "xhigh"); err != nil {
+	evalModel, evalEffort := "mini-x", "low"
+	updated, err := reg.UpdateRuntime("codex_1", RuntimePatch{
+		Model: "gpt-5.6-sol", ReasoningEffort: "xhigh",
+		EvalModel: &evalModel, EvalReasoningEffort: &evalEffort,
+	})
+	if err != nil {
 		t.Fatalf("更新失败: %v", err)
 	}
-	// List 按适配器名排序（claude 先于 codex）——按 ID 定位断言
-	find := func(id string) Executable {
-		for _, e := range reg.List() {
-			if e.ID == id {
-				return e
-			}
-		}
-		t.Fatalf("实例 %s 不在列表", id)
-		return Executable{}
+	if updated.Model != "gpt-5.6-sol" || updated.ReasoningEffort != "xhigh" || updated.EvalModel != "mini-x" || updated.EvalReasoningEffort != "low" {
+		t.Fatalf("四字段更新未生效: %+v", updated)
 	}
-	if got := find("codex_1"); got.Model != "gpt-5.6-sol" || got.ReasoningEffort != "xhigh" {
-		t.Fatalf("更新未生效: %+v", got)
-	}
-	// 非法档位
-	if err := reg.UpdateRuntime("codex_1", "m", "ultra"); err == nil {
-		t.Fatal("非法 effort 应拒绝")
-	}
-	// 清除覆盖（空串回 CLI 默认）
-	if err := reg.UpdateRuntime("codex_1", "", ""); err != nil {
+	updated, err = reg.UpdateRuntime("codex_1", RuntimePatch{Model: "next-model", ReasoningEffort: "high"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got := find("codex_1"); got.Model != "" || got.ReasoningEffort != "" {
-		t.Fatalf("空串应清除覆盖: %+v", got)
+	if updated.EvalModel != "mini-x" || updated.EvalReasoningEffort != "low" {
+		t.Fatalf("旧客户端省略评估字段必须保留原值: %+v", updated)
 	}
-	// 不存在
-	if err := reg.UpdateRuntime("nope", "m", ""); err == nil {
+	clear := ""
+	updated, err = reg.UpdateRuntime("codex_1", RuntimePatch{EvalModel: &clear, EvalReasoningEffort: &clear})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.EvalModel != "" || updated.EvalReasoningEffort != "" {
+		t.Fatalf("显式空串应清除评估覆盖: %+v", updated)
+	}
+	if _, err := reg.UpdateRuntime("nope", RuntimePatch{}); err == nil {
 		t.Fatal("不存在实例应报 ErrNotFound")
 	}
-	// kimi 拒绝强度档位语义（登记为空面——写入侧不拦 adapter，候选面不呈现；
-	// 端到端由 RuntimeOptionsOf 的空 effort_levels 表达）
-	_ = reg
+}
+
+func TestUpdateRuntimeEffortCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, effort string
+		wantErr          bool
+	}{
+		{name: "codex 合法", id: "codex_1", effort: "xhigh"},
+		{name: "codex 非法", id: "codex_1", effort: "max", wantErr: true},
+		{name: "claude max", id: "claude_1", effort: "max"},
+		{name: "claude minimal 非法", id: "claude_1", effort: "minimal", wantErr: true},
+		{name: "minimax 模型动态档位", id: "mcode_1", effort: "max"},
+		{name: "minimax 非法字符", id: "mcode_1", effort: "high thinking", wantErr: true},
+		{name: "kimi 无强度面", id: "kimi_1", effort: "low", wantErr: true},
+		{name: "zcode 无强度面", id: "zcode_1", effort: "low", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := runtimeTestRegistry(t)
+			_, err := reg.UpdateRuntime(tc.id, RuntimePatch{ReasoningEffort: tc.effort})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("effort %q error=%v，期望 wantErr=%v", tc.effort, err, tc.wantErr)
+			}
+		})
+	}
 }
 
 func TestUpdateRuntimeSurvivesScan(t *testing.T) {
 	reg := runtimeTestRegistry(t)
-	if err := reg.UpdateRuntime("codex_1", "gpt-5.6-sol", "high"); err != nil {
+	evalModel, evalEffort := "mini-x", "low"
+	if _, err := reg.UpdateRuntime("codex_1", RuntimePatch{
+		Model: "gpt-5.6-sol", ReasoningEffort: "high", EvalModel: &evalModel, EvalReasoningEffort: &evalEffort,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	// 再扫描同实例（探测字段刷新）：手编运行参数必须保留
@@ -79,7 +101,7 @@ func TestUpdateRuntimeSurvivesScan(t *testing.T) {
 	}
 	for _, e := range reg.List() {
 		if e.ID == "codex_1" {
-			if e.Model != "gpt-5.6-sol" || e.ReasoningEffort != "high" {
+			if e.Model != "gpt-5.6-sol" || e.ReasoningEffort != "high" || e.EvalModel != "mini-x" || e.EvalReasoningEffort != "low" {
 				t.Fatalf("运行参数被扫描冲掉: %+v", e)
 			}
 			return
@@ -146,23 +168,30 @@ func TestRuntimeOptionsCodexAndMinimax(t *testing.T) {
 	if opts.Dynamic || len(opts.Models) != 0 {
 		t.Fatalf("codex 无官方列表命令: %+v", opts)
 	}
-	if strings.Join(opts.EffortLevels, ",") != "minimal,low,medium,high,xhigh" {
-		t.Fatalf("codex 五档: %+v", opts.EffortLevels)
+	if !opts.EffortConfigurable || strings.Join(opts.EffortLevels, ",") != "minimal,low,medium,high,xhigh" {
+		t.Fatalf("codex 五档: %+v", opts)
 	}
 	opts, err = reg.RuntimeOptionsOf(context.Background(), "mcode_1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(opts.Models) != 0 || len(opts.EffortLevels) != 0 || opts.Dynamic {
-		t.Fatalf("mcode 空面: %+v", opts)
+	if len(opts.Models) != 0 || len(opts.EffortLevels) != 0 || opts.Dynamic || !opts.EffortConfigurable {
+		t.Fatalf("mcode 应为模型动态强度自由输入面: %+v", opts)
 	}
-	// claude：无官方列表命令（空候选+自由输入），无强度面
+	// claude：无官方模型列表，强度为 CLI 文档化五档
 	opts, err = reg.RuntimeOptionsOf(context.Background(), "claude_1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(opts.Models) != 0 || len(opts.EffortLevels) != 0 || opts.Dynamic {
-		t.Fatalf("claude 空面: %+v", opts)
+	if len(opts.Models) != 0 || !opts.EffortConfigurable || strings.Join(opts.EffortLevels, ",") != "low,medium,high,xhigh,max" || opts.Dynamic {
+		t.Fatalf("claude 强度面: %+v", opts)
+	}
+	opts, err = reg.RuntimeOptionsOf(context.Background(), "zcode_1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.EffortConfigurable || len(opts.EffortLevels) != 0 {
+		t.Fatalf("zcode 无强度面: %+v", opts)
 	}
 	if _, err := reg.RuntimeOptionsOf(context.Background(), "nope", nil); err == nil {
 		t.Fatal("不存在实例应报错")
@@ -208,18 +237,18 @@ func TestRuntimeDefaultsFromConfig(t *testing.T) {
 		t.Fatalf("kimi 配置默认值: %+v", opts)
 	}
 
-	// mcode：config.yaml 顶层 defaultModel（缩进的嵌套 models 不参与）
+	// mcode：顶层 defaultModel + defaultModelThinking.effort 直接子键
 	runner3 := &fakeRunner{
 		homes: map[string]string{"wsl|d1": "/home/u"},
 		files: map[string]string{
-			"/home/u/.minimax/config.yaml": "agent:\n  models:\n    m: 1\ndefaultModel: minimax/MiniMax-M3\n",
+			"/home/u/.minimax/config.yaml": "agent:\n  models:\n    m: 1\ndefaultModel: minimax/MiniMax-M3\ndefaultModelThinking:\n  effort: max\n",
 		},
 	}
 	opts, err = reg.RuntimeOptionsOf(context.Background(), "mcode_1", runner3)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if opts.DefaultModel != "minimax/MiniMax-M3" || opts.DefaultSource != "config" {
+	if opts.DefaultModel != "minimax/MiniMax-M3" || opts.DefaultEffort != "max" || opts.DefaultSource != "config" {
 		t.Fatalf("mcode 配置默认值: %+v", opts)
 	}
 

@@ -1,5 +1,5 @@
-// v1.48 运行参数 argv 契约：模型覆盖（--model provider/model）全任务生效；
-// 评估任务 EvalModel 优先于 Model。mcode 无思考强度面（实证 0.2.7）。
+// 运行参数 argv 契约：模型与 --effort 共用任务分类；内部评估任务优先
+// EvalModel/EvalReasoningEffort，公开产出任务使用主配置（mcode 0.7.9 原生强度面）。
 package minimax
 
 import (
@@ -42,5 +42,27 @@ func TestRuntimeModelArgsMinimax(t *testing.T) {
 	_, _ = h.Result()
 	if hasArg(exec2.calls[0].argv, "--model") {
 		t.Fatalf("无覆盖不得注入 --model: %v", exec2.calls[0].argv)
+	}
+}
+
+func TestRuntimeEvaluationOverridesAllKindsMinimax(t *testing.T) {
+	s := &session{adapter: New(Config{
+		Model: "minimax/main", EvalModel: "minimax/eval",
+		ReasoningEffort: "high", EvalReasoningEffort: "low",
+	})}
+	for _, tc := range []struct {
+		kind          agent.TaskKind
+		model, effort string
+	}{
+		{kind: agent.KindEvaluateClosure, model: "minimax/eval", effort: "low"},
+		{kind: agent.KindReviewMemory, model: "minimax/eval", effort: "low"},
+		{kind: agent.KindGenerate, model: "minimax/main", effort: "high"},
+		{kind: agent.KindSummarize, model: "minimax/main", effort: "high"},
+		{kind: agent.KindReplyOrPass, model: "minimax/main", effort: "high"},
+	} {
+		argv := s.runtimeArgs(agent.Task{Kind: tc.kind})
+		if !hasArg(argv, tc.model) || !hasArg(argv, tc.effort) {
+			t.Fatalf("%s 应使用模型 %s、强度 %s：%v", tc.kind, tc.model, tc.effort, argv)
+		}
 	}
 }

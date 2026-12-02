@@ -743,14 +743,15 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 				switch exe.Adapter {
 				case "codex":
 					cfg := codex.Config{CodexPath: exe.Path, Timeout: 180 * time.Second, WorkDir: dir,
-						EvalModel: exe.EvalModel, Model: exe.Model, ReasoningEffort: exe.ReasoningEffort}
+						EvalModel: exe.EvalModel, Model: exe.Model,
+						ReasoningEffort: exe.ReasoningEffort, EvalReasoningEffort: exe.EvalReasoningEffort}
 					if wslHome != "" {
 						cfg.WSLDistro = exe.Distro
 						cfg.WSLHome = wslHome
 					}
 					// 四轮复审 #9：重登/换实例驱逐旧会话——经签名门控（同配置不驱逐）。
 					if err := registerAdapter(profileID,
-						strings.Join([]string{exe.Path, dir, exe.Distro, wslHome, exe.Model, exe.EvalModel, exe.ReasoningEffort}, "\x1f"),
+						strings.Join([]string{exe.Path, dir, exe.Distro, wslHome, exe.Model, exe.EvalModel, exe.ReasoningEffort, exe.EvalReasoningEffort}, "\x1f"),
 						func() error { return supervisor.RegisterFor(profileID, codex.New(cfg)) }); err != nil {
 						logger.Warn("codex adapter register failed", "profile", profileID, "err", err)
 						continue
@@ -781,13 +782,14 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 					// M3-1 观测基座：第三个真实适配器（mcode exec stream-json + --session 恢复，
 					// 提示词走 stdin——无 argv 上限；三 agent 同房构成真实并行/竞争场景）。
 					cfg := minimax.Config{McodePath: exe.Path, Timeout: 180 * time.Second, WorkDir: dir,
-						EvalModel: exe.EvalModel, Model: exe.Model}
+						EvalModel: exe.EvalModel, Model: exe.Model,
+						ReasoningEffort: exe.ReasoningEffort, EvalReasoningEffort: exe.EvalReasoningEffort}
 					if wslHome != "" {
 						cfg.WSLDistro = exe.Distro
 						cfg.WSLHome = wslHome
 					}
 					if err := registerAdapter(profileID,
-						strings.Join([]string{exe.Path, dir, exe.Distro, wslHome, exe.Model, exe.EvalModel}, "\x1f"),
+						strings.Join([]string{exe.Path, dir, exe.Distro, wslHome, exe.Model, exe.EvalModel, exe.ReasoningEffort, exe.EvalReasoningEffort}, "\x1f"),
 						func() error { return supervisor.RegisterFor(profileID, minimax.New(cfg)) }); err != nil {
 						logger.Warn("minimax adapter register failed", "profile", profileID, "err", err)
 						continue
@@ -819,13 +821,14 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 					// YOLO 等价；提示词走 stdin 一等通道——无 argv 上限；模型覆盖原生
 					// --model flag；无 --cwd——工作目录经 Execer dir 传递）。
 					cfg := claude.Config{ClaudePath: exe.Path, Timeout: 180 * time.Second, WorkDir: dir,
-						EvalModel: exe.EvalModel, Model: exe.Model}
+						EvalModel: exe.EvalModel, Model: exe.Model,
+						ReasoningEffort: exe.ReasoningEffort, EvalReasoningEffort: exe.EvalReasoningEffort}
 					if wslHome != "" {
 						cfg.WSLDistro = exe.Distro
 						cfg.WSLHome = wslHome
 					}
 					if err := registerAdapter(profileID,
-						strings.Join([]string{exe.Path, dir, exe.Distro, wslHome, exe.Model, exe.EvalModel}, "\x1f"),
+						strings.Join([]string{exe.Path, dir, exe.Distro, wslHome, exe.Model, exe.EvalModel, exe.ReasoningEffort, exe.EvalReasoningEffort}, "\x1f"),
 						func() error { return supervisor.RegisterFor(profileID, claude.New(cfg)) }); err != nil {
 						logger.Warn("claude adapter register failed", "profile", profileID, "err", err)
 						continue

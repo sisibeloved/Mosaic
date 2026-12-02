@@ -441,11 +441,7 @@ func (s *session) execer() Execer {
 // 优先级 EvalModel > Model > CLI 默认（评估降档不被主模型覆盖吞掉）。非空时
 // 经 provider 配置 overlay 生效（zcode 无 --model flag）。
 func (s *session) effectiveModel(task agent.Task) string {
-	model := s.adapter.cfg.Model
-	if task.Kind == agent.KindEvaluateIntent && s.adapter.cfg.EvalModel != "" {
-		model = s.adapter.cfg.EvalModel
-	}
-	return model
+	return agent.ModelForTask(task.Kind, s.adapter.cfg.Model, s.adapter.cfg.EvalModel)
 }
 
 // homeDir 运行面 HOME（native 用宿主家目录；WSL 用发行版内 HOME）。native 侧

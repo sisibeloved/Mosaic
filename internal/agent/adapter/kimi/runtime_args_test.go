@@ -44,3 +44,22 @@ func TestRuntimeModelArgsKimi(t *testing.T) {
 		t.Fatalf("无覆盖不得注入 -m: %v", exec2.calls[0].argv)
 	}
 }
+
+func TestRuntimeEvaluationModelAllKindsKimi(t *testing.T) {
+	s := &session{adapter: New(Config{Model: "main-model", EvalModel: "eval-model"})}
+	for _, tc := range []struct {
+		kind  agent.TaskKind
+		model string
+	}{
+		{kind: agent.KindEvaluateClosure, model: "eval-model"},
+		{kind: agent.KindReviewMemory, model: "eval-model"},
+		{kind: agent.KindGenerate, model: "main-model"},
+		{kind: agent.KindSummarize, model: "main-model"},
+		{kind: agent.KindReplyOrPass, model: "main-model"},
+	} {
+		argv := s.runtimeArgs(agent.Task{Kind: tc.kind})
+		if !hasArg(argv, tc.model) {
+			t.Fatalf("%s 应使用模型 %s：%v", tc.kind, tc.model, argv)
+		}
+	}
+}

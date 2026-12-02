@@ -2037,36 +2037,6 @@ func (e RuntimeRequirementsWorkspaceAccess) Valid() bool {
 	}
 }
 
-// Defines values for RuntimeUpdateRequestReasoningEffort.
-const (
-	RuntimeUpdateRequestReasoningEffortEmpty   RuntimeUpdateRequestReasoningEffort = ""
-	RuntimeUpdateRequestReasoningEffortHigh    RuntimeUpdateRequestReasoningEffort = "high"
-	RuntimeUpdateRequestReasoningEffortLow     RuntimeUpdateRequestReasoningEffort = "low"
-	RuntimeUpdateRequestReasoningEffortMedium  RuntimeUpdateRequestReasoningEffort = "medium"
-	RuntimeUpdateRequestReasoningEffortMinimal RuntimeUpdateRequestReasoningEffort = "minimal"
-	RuntimeUpdateRequestReasoningEffortXhigh   RuntimeUpdateRequestReasoningEffort = "xhigh"
-)
-
-// Valid indicates whether the value is a known member of the RuntimeUpdateRequestReasoningEffort enum.
-func (e RuntimeUpdateRequestReasoningEffort) Valid() bool {
-	switch e {
-	case RuntimeUpdateRequestReasoningEffortEmpty:
-		return true
-	case RuntimeUpdateRequestReasoningEffortHigh:
-		return true
-	case RuntimeUpdateRequestReasoningEffortLow:
-		return true
-	case RuntimeUpdateRequestReasoningEffortMedium:
-		return true
-	case RuntimeUpdateRequestReasoningEffortMinimal:
-		return true
-	case RuntimeUpdateRequestReasoningEffortXhigh:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for RuntimeViewHost.
 const (
 	Native RuntimeViewHost = "native"
@@ -3962,8 +3932,11 @@ type Executable struct {
 	Distro  *string `json:"distro,omitempty"`
 	Enabled bool    `json:"enabled"`
 
-	// EvalModel 评估任务专用模型（手编；空 = 与生成同模型）
+	// EvalModel 内部评估任务专用模型（空 = 与生成同模型）
 	EvalModel *string `json:"eval_model,omitempty"`
+
+	// EvalReasoningEffort 内部评估任务专用思考强度（空 = 沿用主强度）
+	EvalReasoningEffort *string `json:"eval_reasoning_effort,omitempty"`
 
 	// Id 注册表唯一 ID（adapter@runtime:path）
 	Id string `json:"id"`
@@ -3971,14 +3944,14 @@ type Executable struct {
 	// LoginState logged_in | logged_out | unknown
 	LoginState *string `json:"login_state,omitempty"`
 
-	// Model 模型覆盖（v1.48；空 = CLI 自身配置默认）
+	// Model 主模型覆盖（空 = CLI 自身配置默认）
 	Model *string `json:"model,omitempty"`
 	Path  string  `json:"path"`
 
 	// Priority 家族裁定优先级（数值小者优先；列表已按 adapter→priority→path 排序）
 	Priority *int `json:"priority,omitempty"`
 
-	// ReasoningEffort 思考强度（v1.48；仅 codex 有此面；空 = CLI 默认）
+	// ReasoningEffort 主思考强度（Codex/MiniMax/Claude；空 = CLI 默认）
 	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
 
 	// Runtime native | wsl
@@ -5462,9 +5435,9 @@ type RuntimeLeaseView struct {
 // RuntimeLeaseViewState defines model for RuntimeLeaseView.State.
 type RuntimeLeaseViewState string
 
-// RuntimeOptions 模型候选与思考强度档位（设置页下拉数据源）+ 确定量默认值（v1.49）。
+// RuntimeOptions 模型候选与思考强度能力面（固定下拉或模型动态自由输入）+ 确定量默认值。
 type RuntimeOptions struct {
-	// DefaultEffort 不覆盖时的 CLI 默认思考强度（codex 官方默认 medium）
+	// DefaultEffort 不覆盖时的 CLI 默认思考强度（配置文件值优先）
 	DefaultEffort *string `json:"default_effort,omitempty"`
 
 	// DefaultModel 不覆盖时的 CLI 默认模型（配置文件值优先；空 = CLI 内置预设未公布）
@@ -5476,7 +5449,10 @@ type RuntimeOptions struct {
 	// Dynamic true = CLI 实查候选（kimi）；false = 无官方列表命令（空候选+自由输入）
 	Dynamic bool `json:"dynamic"`
 
-	// EffortLevels 思考强度档位（仅 codex 非空）
+	// EffortConfigurable 是否支持强度覆盖；true + 空 effort_levels = 自由输入并由 CLI 按模型校验
+	EffortConfigurable bool `json:"effort_configurable"`
+
+	// EffortLevels 固定思考强度候选（Codex/Claude）；MiniMax 模型动态档位为空
 	EffortLevels []string `json:"effort_levels"`
 	Models       []struct {
 		DisplayName *string `json:"display_name,omitempty"`
@@ -5509,17 +5485,20 @@ type RuntimeSyncResult struct {
 	Refreshed int `json:"refreshed"`
 }
 
-// RuntimeUpdateRequest 运行参数更新体（全量替换；空串 = 清除覆盖回 CLI 默认）。
+// RuntimeUpdateRequest 运行参数更新体。主字段全量替换；评估字段省略 = 保留、空串 = 清除。
 type RuntimeUpdateRequest struct {
-	// Model 模型覆盖（codex/kimi 走 -m；mcode 走 --model provider/model）
+	// EvalModel 内部评估任务专用模型；省略保留原值，空串清除
+	EvalModel *string `json:"eval_model,omitempty"`
+
+	// EvalReasoningEffort 内部评估任务专用强度；省略保留原值，空串清除
+	EvalReasoningEffort *string `json:"eval_reasoning_effort,omitempty"`
+
+	// Model 主模型覆盖（codex/kimi 走 -m；mcode 走 --model provider/model）
 	Model string `json:"model"`
 
-	// ReasoningEffort 思考强度（仅 codex；空 = CLI 默认）
-	ReasoningEffort RuntimeUpdateRequestReasoningEffort `json:"reasoning_effort"`
+	// ReasoningEffort 主思考强度（Codex/MiniMax/Claude；空 = CLI 默认；具体合法值由 adapter 校验）
+	ReasoningEffort string `json:"reasoning_effort"`
 }
-
-// RuntimeUpdateRequestReasoningEffort 思考强度（仅 codex；空 = CLI 默认）
-type RuntimeUpdateRequestReasoningEffort string
 
 // RuntimeView 运行时记录（一份可执行实例的 Harness/主机/能力与健康状态）：
 // 发现自 harness 注册表（sync 单向搬运）；version/login 为最近探测
@@ -6823,7 +6802,7 @@ type ServerInterface interface {
 	// AddHarnessExecutable 手动登记 agent CLI（探测失败拒收）
 	// (POST /v1/harness/executables)
 	AddHarnessExecutable(w http.ResponseWriter, r *http.Request)
-	// UpdateHarnessExecutable 更新运行参数（模型覆盖与思考强度；v1.48）
+	// UpdateHarnessExecutable 更新生成与内部评估运行参数
 	// (PUT /v1/harness/executables/{id})
 	UpdateHarnessExecutable(w http.ResponseWriter, r *http.Request, id ExecutableID)
 	// GetHarnessExecutableAccountLogin zcode 账号登录状态（独立登录档——OAuth 账号 provider）
@@ -6841,7 +6820,7 @@ type ServerInterface interface {
 	// EnableHarnessExecutable 启用可执行项（登录门控；启用后 ≤10s 入座，无需重启）
 	// (POST /v1/harness/executables/{id}/enable)
 	EnableHarnessExecutable(w http.ResponseWriter, r *http.Request, id ExecutableID)
-	// GetHarnessExecutableModels 模型候选与思考强度档位（v1.48）
+	// GetHarnessExecutableModels 模型候选与统一思考强度能力面
 	// (GET /v1/harness/executables/{id}/models)
 	GetHarnessExecutableModels(w http.ResponseWriter, r *http.Request, id ExecutableID)
 	// RunHarnessExecutableUpdate 启动 Agent CLI 更新任务（0.4.1；异步——过程经 SSE 可视化）

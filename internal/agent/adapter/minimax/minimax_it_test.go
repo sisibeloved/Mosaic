@@ -61,7 +61,7 @@ func TestMinimaxRealEvaluateIntent_IT(t *testing.T) {
 	if !loggedIn(t) {
 		t.Skip("mcode 未登录：真实调用无法进行（登录门控语义见 harness IT）")
 	}
-	adapter := New(Config{McodePath: mcodePath, Timeout: 180 * time.Second})
+	adapter := New(Config{McodePath: mcodePath, Timeout: 180 * time.Second, ReasoningEffort: "high", EvalReasoningEffort: "low"})
 	ctx := context.Background()
 	session, err := adapter.Boot(ctx, agent.Profile{ProfileID: "p-it", Adapter: "minimax"})
 	if err != nil {
@@ -142,7 +142,7 @@ func TestMinimaxRealGeneratePublishable_IT(t *testing.T) {
 	if !loggedIn(t) {
 		t.Skip("mcode 未登录")
 	}
-	adapter := New(Config{McodePath: mcodePath, Timeout: 180 * time.Second})
+	adapter := New(Config{McodePath: mcodePath, Timeout: 180 * time.Second, ReasoningEffort: "low"})
 	session, _ := adapter.Boot(context.Background(), agent.Profile{ProfileID: "p-it3", Adapter: "minimax"})
 	defer session.Close()
 

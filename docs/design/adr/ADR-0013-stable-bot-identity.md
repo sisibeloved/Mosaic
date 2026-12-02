@@ -40,7 +40,7 @@ Scan 后对"本次未发现"的 auto 项执行：
 - **确认消亡才重绑**：`runner.Exists(旧路径) == false` 且（旧项 native，或旧 distro
   当前可达）——WSL 发行版整体下线时无法区分"暂时查不到"与"确实没了"，保守不绑。
 - **单候选**：同 adapter 的本次新发现项恰一个时，把旧项的 BotID、Model/EvalModel/
-  ReasoningEffort 迁给新项；Enabled 仅在新项 logged_in 时迁移（登录硬门不因重绑
+  ReasoningEffort/EvalReasoningEffort 迁给新项；Enabled 仅在新项 logged_in 时迁移（登录硬门不因重绑
   破例）；旧项移除。多候选（歧义）不绑——用户手动选择，各得新身份。
 - **手动登记项永不自动重绑**（用户显式管理的登记面）。
 - 新旧路径并存（多实例）不绑——ADR-0012 的 C 轨多实例语义不变。

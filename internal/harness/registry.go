@@ -69,10 +69,11 @@ type Executable struct {
 	// 在 CLI 侧的既有选择，Mosaic 只在显式覆盖时传参）。v1.48 实证：codex/kimi
 	// 为 -m、mcode 为 --model provider/model。
 	Model string `json:"model,omitempty"`
-	// ReasoningEffort 思考强度（手编维护，跨扫描保留；空 = CLI 默认）。v1.48
-	// 实证：仅 codex 有此面（-c model_reasoning_effort=五档）；kimi 思考内建于
-	// 模型能力（capabilities.thinking，无用户档位）、mcode 无。
+	// ReasoningEffort 主思考强度（跨扫描保留；空 = CLI 默认）。Codex/MiniMax/
+	// Claude 映射到各自原生参数；Kimi/ZCode 无通用档位，写入时显式拒绝。
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	// EvalReasoningEffort 内部评估任务专用强度（空 = 沿用 ReasoningEffort）。
+	EvalReasoningEffort string `json:"eval_reasoning_effort,omitempty"`
 }
 
 // BotIDOf 稳定身份读取（防御面：旧文件未及祖父化时回退 ID 派生）。
@@ -444,6 +445,7 @@ func (r *Registry) upsertLocked(exe Executable) {
 			exe.EvalModel = prev.EvalModel // 手编的评估降档跨扫描保留（扫描不产生该字段）
 			exe.Model = prev.Model         // 手编的模型覆盖跨扫描保留（同上）
 			exe.ReasoningEffort = prev.ReasoningEffort
+			exe.EvalReasoningEffort = prev.EvalReasoningEffort
 			if prev.Source == SourceManual {
 				exe.Source = SourceManual
 				if prev.Channel != "" {
@@ -613,6 +615,7 @@ func (r *Registry) rebindVanishedLocked(ctx context.Context, runner Runner, disc
 			// 身份引用随 BotID 一并延续（ADR-0017：同一 Agent 的部署位置变化）
 			n.AgentID = g.exe.AgentID
 			n.Model, n.EvalModel, n.ReasoningEffort = g.exe.Model, g.exe.EvalModel, g.exe.ReasoningEffort
+			n.EvalReasoningEffort = g.exe.EvalReasoningEffort
 			if g.exe.Enabled && n.Login == LoginLoggedIn {
 				n.Enabled = true
 			}
@@ -857,23 +860,49 @@ func (r *Registry) EnabledList() []Executable {
 	return out
 }
 
-// UpdateRuntime 更新运行参数（v1.48：模型覆盖与思考强度；空值 = 清除覆盖回
-// CLI 自身配置默认）。座位在下次 resync（≤10s）拿到新参数。
-func (r *Registry) UpdateRuntime(id, model, reasoningEffort string) error {
-	if reasoningEffort != "" && !codexEffortSet[reasoningEffort] {
-		return fmt.Errorf("%w: reasoning_effort 取值 %v", ErrInvalidEntry, codexEffortLevels)
-	}
-	if len(model) > 120 {
-		return fmt.Errorf("%w: model 超 120 字", ErrInvalidEntry)
+// RuntimePatch 运行参数更新。主模型/主强度保持全量替换；评估字段用指针区分
+// 旧客户端省略（保留原值）与显式空串（清除覆盖）。
+type RuntimePatch struct {
+	Model               string
+	ReasoningEffort     string
+	EvalModel           *string
+	EvalReasoningEffort *string
+}
+
+// UpdateRuntime 更新运行参数并返回更新后的快照。座位在下次 resync（≤10s）生效。
+func (r *Registry) UpdateRuntime(id string, patch RuntimePatch) (Executable, error) {
+	if len(patch.Model) > 120 || patch.EvalModel != nil && len(*patch.EvalModel) > 120 {
+		return Executable{}, fmt.Errorf("%w: model/eval_model 超 120 字", ErrInvalidEntry)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for i := range r.exes {
-		if r.exes[i].ID == id {
-			r.exes[i].Model = model
-			r.exes[i].ReasoningEffort = reasoningEffort
-			return r.saveLocked()
+		if r.exes[i].ID != id {
+			continue
 		}
+		adapter := r.exes[i].Adapter
+		if err := validateReasoningEffort(adapter, patch.ReasoningEffort); err != nil {
+			return Executable{}, err
+		}
+		if patch.EvalReasoningEffort != nil {
+			if err := validateReasoningEffort(adapter, *patch.EvalReasoningEffort); err != nil {
+				return Executable{}, err
+			}
+		}
+		updated := r.exes[i]
+		updated.Model = patch.Model
+		updated.ReasoningEffort = patch.ReasoningEffort
+		if patch.EvalModel != nil {
+			updated.EvalModel = *patch.EvalModel
+		}
+		if patch.EvalReasoningEffort != nil {
+			updated.EvalReasoningEffort = *patch.EvalReasoningEffort
+		}
+		r.exes[i] = updated
+		if err := r.saveLocked(); err != nil {
+			return Executable{}, err
+		}
+		return updated, nil
 	}
-	return ErrNotFound
+	return Executable{}, ErrNotFound
 }

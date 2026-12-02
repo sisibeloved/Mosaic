@@ -436,6 +436,77 @@ func (b *blockingExecer) Exec(ctx context.Context, argv, env []string, stdin str
 	return "", -1, ctx.Err()
 }
 
+type deadlineExitExecer struct{}
+
+func (b *deadlineExitExecer) Exec(ctx context.Context, argv, env []string, stdin string) (string, int, error) {
+	<-ctx.Done()
+	return "", -1, nil // 生产 processExecer：被杀的进程以 ExitError/退出码返回，err=nil
+}
+
+func TestTaskDeadlineReportsTimeout(t *testing.T) {
+	adapter := New(Config{CodexPath: "/bin/codex", Execer: &deadlineExitExecer{}, Timeout: 20 * time.Millisecond})
+	session, _ := adapter.Boot(context.Background(), agent.Profile{ProfileID: "p", Adapter: "codex"})
+	defer session.Close()
+	h, _ := session.Run(context.Background(), agent.Task{TaskID: "t", Kind: agent.KindEvaluateIntent})
+	_, err := h.Result()
+	if err == nil || !strings.Contains(err.Error(), "任务超时") || strings.Contains(err.Error(), "无 agent_message") {
+		t.Fatalf("期限耗尽应明确报超时，不得误报空输出：%v", err)
+	}
+}
+
+func TestTaskDeadlineParentCancelYieldsStale(t *testing.T) {
+	adapter := New(Config{CodexPath: "/bin/codex", Execer: &deadlineExitExecer{}, Timeout: time.Second})
+	session, _ := adapter.Boot(context.Background(), agent.Profile{ProfileID: "p", Adapter: "codex"})
+	defer session.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	h, _ := session.Run(ctx, agent.Task{TaskID: "t", Kind: agent.KindEvaluateIntent})
+	cancel()
+	if _, err := h.Result(); err != agent.ErrStale {
+		t.Fatalf("父上下文取消应保持 ErrStale：%v", err)
+	}
+}
+
+type staticExitExecer struct {
+	stdout string
+	code   int
+}
+
+func (e *staticExitExecer) Exec(context.Context, []string, []string, string) (string, int, error) {
+	return e.stdout, e.code, nil
+}
+
+func TestNonzeroExitDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name, stdout, want string
+		code               int
+	}{
+		{name: "流内富错误优先", stdout: `{"type":"turn.failed","error":{"message":"upstream broken"}}`, code: 4, want: "upstream broken"},
+		{name: "无富错误报退出码", stdout: `{"type":"thread.started","thread_id":"thr_1"}`, code: 4, want: "退出码 4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter := New(Config{CodexPath: "/bin/codex", Execer: &staticExitExecer{stdout: tc.stdout, code: tc.code}, Timeout: time.Second})
+			session, _ := adapter.Boot(context.Background(), agent.Profile{ProfileID: "p", Adapter: "codex"})
+			defer session.Close()
+			h, _ := session.Run(context.Background(), agent.Task{TaskID: "t", Kind: agent.KindEvaluateIntent})
+			_, err := h.Result()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("错误应包含 %q：%v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestNonzeroExitSuccessWithoutMessageKeepsDiagnostic(t *testing.T) {
+	adapter := New(Config{CodexPath: "/bin/codex", Execer: &staticExitExecer{}, Timeout: time.Second})
+	session, _ := adapter.Boot(context.Background(), agent.Profile{ProfileID: "p", Adapter: "codex"})
+	defer session.Close()
+	h, _ := session.Run(context.Background(), agent.Task{TaskID: "t", Kind: agent.KindEvaluateIntent})
+	_, err := h.Result()
+	if err == nil || !strings.Contains(err.Error(), "无 agent_message 输出") {
+		t.Fatalf("正常退出但无消息应保留原诊断：%v", err)
+	}
+}
+
 func TestUnknownKindRejected(t *testing.T) {
 	adapter := newTestAdapter(&fakeExecer{})
 	session, _ := adapter.Boot(context.Background(), agent.Profile{ProfileID: "p", Adapter: "codex"})

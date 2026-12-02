@@ -46,9 +46,12 @@ type Config struct {
 	// EvalModel 评估任务专用模型（--model provider/model；空 = 与生成同模型）。
 	// dogfood 性能治理：评估输出仅几十 token，评估可降档、生成保持主模型。
 	EvalModel string
-	// Model 模型覆盖（v1.48：--model provider/model；空 = CLI 默认）。
-	// mcode 0.2.7 无思考强度面、无模型列表子命令（provider list 只列凭据源）。
+	// Model 模型覆盖（--model provider/model；空 = CLI 默认）。
 	Model string
+	// ReasoningEffort 主思考强度（--effort；空 = CLI 默认；mcode 0.7.9 原生支持）。
+	ReasoningEffort string
+	// EvalReasoningEffort 内部评估任务专用强度（空 = 沿用 ReasoningEffort）。
+	EvalReasoningEffort string
 }
 
 // Execer 进程执行抽象（UT 捕获/阻塞；生产为真实 mcode 子进程）。
@@ -317,14 +320,16 @@ func (s *session) execer() Execer {
 // runtimeArgs 运行参数（v1.48 设置面）：模型覆盖（--model）。评估任务优先级
 // EvalModel > Model > CLI 默认（评估降档不被主模型覆盖吞掉）。
 func (s *session) runtimeArgs(task agent.Task) []string {
-	model := s.adapter.cfg.Model
-	if task.Kind == agent.KindEvaluateIntent && s.adapter.cfg.EvalModel != "" {
-		model = s.adapter.cfg.EvalModel
-	}
+	var args []string
+	model := agent.ModelForTask(task.Kind, s.adapter.cfg.Model, s.adapter.cfg.EvalModel)
 	if model != "" {
-		return []string{"--model", model}
+		args = append(args, "--model", model)
 	}
-	return nil
+	effort := agent.ReasoningEffortForTask(task.Kind, s.adapter.cfg.ReasoningEffort, s.adapter.cfg.EvalReasoningEffort)
+	if effort != "" {
+		args = append(args, "--effort", effort)
+	}
+	return args
 }
 
 // envFor 按运行面构造子进程环境（native 用宿主 HOME；wsl 用发行版内 HOME）。

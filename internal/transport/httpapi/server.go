@@ -827,11 +827,13 @@ func (s *server) DisableHarnessExecutable(w http.ResponseWriter, r *http.Request
 	s.setEnabled(w, r, id, false)
 }
 
-// runtimeUpdateRequest 运行参数更新体（v1.48：模型覆盖与思考强度；全量替换
-// 语义，空串 = 清除覆盖回 CLI 自身配置默认）。
+// runtimeUpdateRequest 运行参数更新体：主字段全量替换；评估字段省略保留、
+// 显式空串清除，避免旧客户端更新主字段时误删评估覆盖。
 type runtimeUpdateRequest struct {
-	Model           string `json:"model"`
-	ReasoningEffort string `json:"reasoning_effort"`
+	Model               string  `json:"model"`
+	ReasoningEffort     string  `json:"reasoning_effort"`
+	EvalModel           *string `json:"eval_model"`
+	EvalReasoningEffort *string `json:"eval_reasoning_effort"`
 }
 
 // UpdateHarnessExecutable PUT /v1/harness/executables/{id}：更新运行参数。
@@ -857,7 +859,11 @@ func (s *server) UpdateHarnessExecutable(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusBadRequest, "bad_request", "请求体不合法："+err.Error())
 		return
 	}
-	if err := s.deps.Harness.UpdateRuntime(id, req.Model, req.ReasoningEffort); err != nil {
+	updated, err := s.deps.Harness.UpdateRuntime(id, harness.RuntimePatch{
+		Model: req.Model, ReasoningEffort: req.ReasoningEffort,
+		EvalModel: req.EvalModel, EvalReasoningEffort: req.EvalReasoningEffort,
+	})
+	if err != nil {
 		if errors.Is(err, harness.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", err.Error())
 			return
@@ -869,12 +875,15 @@ func (s *server) UpdateHarnessExecutable(w http.ResponseWriter, r *http.Request,
 		s.writeDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "model": req.Model, "reasoning_effort": req.ReasoningEffort})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "ok", "model": updated.Model, "reasoning_effort": updated.ReasoningEffort,
+		"eval_model": updated.EvalModel, "eval_reasoning_effort": updated.EvalReasoningEffort,
+	})
 }
 
 // GetHarnessExecutableModels GET /v1/harness/executables/{id}/models：模型候选
-// 与思考强度档位（kimi 经 CLI 实查 provider list --json——唯一支持动态列表的
-// 一家；codex 五档强度+空候选自由输入；mcode 空面。实证 2026-09-03）。
+// 与统一强度能力面。Codex/Claude 固定候选；MiniMax 动态档位自由输入；
+// Kimi/ZCode 明确不支持。
 func (s *server) GetHarnessExecutableModels(w http.ResponseWriter, r *http.Request, id apigen.ExecutableID) {
 	if s.deps.Harness == nil {
 		writeError(w, http.StatusServiceUnavailable, "harness_unavailable", "宿主注册表未配置")

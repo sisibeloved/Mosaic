@@ -17,6 +17,7 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 )
@@ -32,8 +33,10 @@ type RuntimeOptions struct {
 	Models []ModelOption `json:"models"`
 	// Dynamic 候选是否 CLI 实查（kimi）：false = 无官方列表命令（空候选+自由输入）。
 	Dynamic bool `json:"dynamic"`
-	// EffortLevels 思考强度档位（仅 codex 五档；空 = 该 adapter 无强度面）。
+	// EffortLevels 固定强度候选；MiniMax 为模型动态档位时为空。
 	EffortLevels []string `json:"effort_levels"`
+	// EffortConfigurable 是否支持强度覆盖。true + 空 levels = 自由输入并由 CLI 校验。
+	EffortConfigurable bool `json:"effort_configurable"`
 	// DefaultModel/DefaultEffort 不覆盖时的 CLI 默认（v1.49 确定量）：配置文件值
 	// 优先（source=config），缺失回退官方文档/出厂默认（source=builtin）。两者
 	// 皆空 = 无任何确定量（codex 未配置时模型为 CLI 内置预设，官方未公布常量）。
@@ -42,12 +45,52 @@ type RuntimeOptions struct {
 	DefaultSource string `json:"default_source,omitempty"` // config | builtin | ""
 }
 
-// codexEffortLevels codex model_reasoning_effort 档位（v1.48 实证：负责人
-// config 在用 xhigh；CLI help 的 -c 通道接受 config.toml 全部键）。
-var codexEffortLevels = []string{"minimal", "low", "medium", "high", "xhigh"}
+// effortCapability 统一驱动写入校验和设置页能力面。levels 为空而 configurable
+// 为 true 表示模型动态档位（MiniMax），由 CLI 按所选模型校验，不虚构静态候选。
+type effortCapability struct {
+	configurable bool
+	levels       []string
+}
 
-var codexEffortSet = map[string]bool{
-	"minimal": true, "low": true, "medium": true, "high": true, "xhigh": true,
+var adapterEffortCapabilities = map[string]effortCapability{
+	"codex":   {configurable: true, levels: []string{"minimal", "low", "medium", "high", "xhigh"}},
+	"minimax": {configurable: true},
+	"claude":  {configurable: true, levels: []string{"low", "medium", "high", "xhigh", "max"}},
+}
+
+func validateReasoningEffort(adapter, effort string) error {
+	if effort == "" {
+		return nil
+	}
+	capability := adapterEffortCapabilities[adapter]
+	if !capability.configurable {
+		return fmt.Errorf("%w: %s 不支持推理强度配置", ErrInvalidEntry, adapter)
+	}
+	if len(effort) > 32 || !effortToken(effort) {
+		return fmt.Errorf("%w: reasoning_effort 须为不超过 32 字的小写字母/数字/连字符", ErrInvalidEntry)
+	}
+	if len(capability.levels) > 0 {
+		for _, level := range capability.levels {
+			if effort == level {
+				return nil
+			}
+		}
+		return fmt.Errorf("%w: %s reasoning_effort 取值 %q，可选 %v", ErrInvalidEntry, adapter, effort, capability.levels)
+	}
+	return nil
+}
+
+func effortToken(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		if strings.ContainsRune("abcdefghijklmnopqrstuvwxyz0123456789-_", r) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // adapterDefaultSpec CLI 默认值的确定量来源（实证 2026-09-01，负责人本机配置 +
@@ -74,6 +117,7 @@ type adapterDefaultSpec struct {
 	tomlModelKey   string // TOML 顶层模型键
 	tomlEffortKey  string // TOML 顶层强度键（仅 codex）
 	yamlModelKey   string // YAML 顶层模型键（mcode）
+	yamlEffortKey  string // YAML defaultModelThinking 的直接子键（mcode effort）
 	jsonModelKey   string // JSON 顶层模型键（claude settings.json）
 	fallbackModel  string // 配置缺失回退（空 = CLI 内置预设未公布，不虚构）
 	fallbackEffort string
@@ -82,14 +126,13 @@ type adapterDefaultSpec struct {
 var adapterDefaultSpecs = map[string]adapterDefaultSpec{
 	"codex":   {configPath: ".codex/config.toml", tomlModelKey: "model", tomlEffortKey: "model_reasoning_effort", fallbackEffort: "medium"},
 	"kimi":    {configPath: ".kimi-code/config.toml", tomlModelKey: "default_model", fallbackModel: "kimi-code/k3-256k"},
-	"minimax": {configPath: ".minimax/config.yaml", yamlModelKey: "defaultModel", fallbackModel: "minimax/MiniMax-M3"},
+	"minimax": {configPath: ".minimax/config.yaml", yamlModelKey: "defaultModel", yamlEffortKey: "effort", fallbackModel: "minimax/MiniMax-M3"},
 	"claude":  {configPath: ".claude/settings.json", jsonModelKey: "model"},
 }
 
-// RuntimeOptionsOf 某实例的模型候选与强度档位：kimi 经 Runner 实查
-// `provider list --json`（失败回退空候选+dynamic=true 保留——UI 提示查询失败
-// 可手输）；codex 返回五档强度与空候选；其余空面。三家均附确定量默认值
-// （v1.49：配置文件优先，官方/出厂回退）。
+// RuntimeOptionsOf 某实例的模型候选与统一强度能力面：kimi 经 Runner 实查
+// `provider list --json`；Codex/Claude 返回固定候选；MiniMax 返回动态档位自由
+// 输入面；Kimi/ZCode 不支持。默认值仍为配置文件优先、官方/出厂回退。
 func (r *Registry) RuntimeOptionsOf(ctx context.Context, id string, runner Runner) (RuntimeOptions, error) {
 	exes := r.List()
 	var exe *Executable
@@ -119,18 +162,11 @@ func (r *Registry) RuntimeOptionsOf(ctx context.Context, id string, runner Runne
 		}
 		opts.Models = parseKimiModels(out)
 		return opts, nil
-	case "codex":
+	default:
+		capability := adapterEffortCapabilities[exe.Adapter]
 		return RuntimeOptions{
-			Models:        []ModelOption{}, // 无官方列表命令：自由输入（placeholder 示例如 gpt-5.6-sol）
-			Dynamic:       false,
-			EffortLevels:  append([]string(nil), codexEffortLevels...),
-			DefaultModel:  defModel,
-			DefaultEffort: defEffort,
-			DefaultSource: defSource,
-		}, nil
-	default: // minimax 及后续适配器
-		return RuntimeOptions{
-			Models: []ModelOption{}, Dynamic: false, EffortLevels: []string{},
+			Models: []ModelOption{}, Dynamic: false,
+			EffortLevels: append([]string{}, capability.levels...), EffortConfigurable: capability.configurable,
 			DefaultModel: defModel, DefaultEffort: defEffort, DefaultSource: defSource,
 		}, nil
 	}
@@ -156,6 +192,7 @@ func resolveDefaults(ctx context.Context, runner Runner, exe *Executable) (model
 			switch {
 			case spec.yamlModelKey != "":
 				model = yamlTopLevelString(content, spec.yamlModelKey)
+				effort = yamlThinkingEffort(content, spec.yamlEffortKey)
 			case spec.jsonModelKey != "":
 				model = jsonTopLevelString(content, spec.jsonModelKey)
 			default:
@@ -215,6 +252,33 @@ func yamlTopLevelString(content, key string) string {
 	for _, ln := range strings.Split(content, "\n") {
 		if strings.HasPrefix(ln, key+":") {
 			val := strings.TrimSpace(strings.TrimPrefix(ln, key+":"))
+			return strings.Trim(val, `"'`)
+		}
+	}
+	return ""
+}
+
+// yamlThinkingEffort 取 defaultModelThinking 的直接子键（官方持久化形状），
+// 不读取 provider/model 下各自声明的 effortOptions。
+func yamlThinkingEffort(content, key string) string {
+	if key == "" {
+		return ""
+	}
+	inSection := false
+	for _, ln := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(ln)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if !strings.HasPrefix(ln, " ") && !strings.HasPrefix(ln, "\t") {
+			inSection = trimmed == "defaultModelThinking:"
+			continue
+		}
+		if !inSection || !strings.HasPrefix(trimmed, key+":") {
+			continue
+		}
+		if strings.HasPrefix(ln, "  ") && !strings.HasPrefix(ln, "   ") || strings.HasPrefix(ln, "\t") && !strings.HasPrefix(ln, "\t\t") {
+			val := strings.TrimSpace(strings.TrimPrefix(trimmed, key+":"))
 			return strings.Trim(val, `"'`)
 		}
 	}

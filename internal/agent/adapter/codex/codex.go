@@ -37,9 +37,10 @@ type Config struct {
 	EvalModel string
 	// Model 模型覆盖（v1.48：-m；空 = CLI config.toml 默认——尊重 CLI 侧既有选择）。
 	Model string
-	// ReasoningEffort 思考强度（v1.48：-c model_reasoning_effort=；五档
-	// minimal/low/medium/high/xhigh；空 = CLI 默认。exec 与 exec resume 面均接受，实证）。
+	// ReasoningEffort 主思考强度（-c model_reasoning_effort=；空 = CLI 默认）。
 	ReasoningEffort string
+	// EvalReasoningEffort 内部评估任务专用强度（空 = 沿用 ReasoningEffort）。
+	EvalReasoningEffort string
 }
 
 // Execer 进程执行抽象（UT 捕获/阻塞；生产为真实 codex 子进程）。
@@ -98,7 +99,7 @@ func (s *session) Run(ctx context.Context, task agent.Task) (agent.Handle, error
 	// ctx 与 cancel 同步接线：Cancel() 必须能立即杀掉在途任务（端口取消契约）
 	task, taskCtx, cancel := agent.WithTaskBudget(ctx, task, s.adapter.cfg.Timeout)
 	h.cancel = cancel
-	go s.execute(taskCtx, task, h)
+	go s.execute(ctx, taskCtx, task, h)
 	return h, nil
 }
 
@@ -106,7 +107,7 @@ func (s *session) Cancel(string) {}
 func (s *session) Close()        {}
 
 // execute 单任务执行：构建提示词 → codex exec [--json]（resume 连续性）→ 解析 → 映射。
-func (s *session) execute(taskCtx context.Context, task agent.Task, h *handle) {
+func (s *session) execute(ctx, taskCtx context.Context, task agent.Task, h *handle) {
 	defer close(h.done)
 	defer func() {
 		if s.adapter.cfg.WSLDistro != "" && taskCtx.Err() != nil {
@@ -147,30 +148,38 @@ func (s *session) execute(taskCtx context.Context, task agent.Task, h *handle) {
 	}
 	argv = append(argv, "-") // 提示词走 stdin：避免 argv 转义与长度问题
 
-	stdout, _, err := s.execer().Exec(taskCtx, argv, s.envFor(), prompt)
-	if err != nil {
-		if taskCtx.Err() != nil {
+	stdout, code, execErr := s.execer().Exec(taskCtx, argv, s.envFor(), prompt)
+	parsed, parseErr := ParseStream([]byte(stdout))
+	if parsed.ThreadID != "" && parsed.ThreadID != thread {
+		s.mu.Lock()
+		s.thread = parsed.ThreadID
+		s.mu.Unlock()
+	}
+	if taskCtx.Err() != nil {
+		if ctx.Err() == nil && errors.Is(taskCtx.Err(), context.DeadlineExceeded) {
+			h.err = fmt.Errorf("codex: 任务超时（%s）：未在时限内收到 agent_message", s.adapter.cfg.Timeout)
+		} else {
 			h.mu.Lock()
-			h.stale = true // 取消/超时：不发布正文，语义同迟到拒绝
+			h.stale = true // 父上下文取消/主动取消：迟到拒绝，不冒充超时
 			h.mu.Unlock()
-			return
 		}
-		h.err = fmt.Errorf("codex: exec: %w", err)
 		return
 	}
-	parsed, err := ParseStream([]byte(stdout))
-	if err != nil {
-		h.err = fmt.Errorf("codex: parse: %w", err)
+	if execErr != nil {
+		h.err = fmt.Errorf("codex: exec: %w", execErr)
+		return
+	}
+	if parseErr != nil {
+		h.err = fmt.Errorf("codex: parse: %w", parseErr)
 		return
 	}
 	if parsed.Err != "" {
 		h.err = fmt.Errorf("codex: turn failed: %s", parsed.Err)
 		return
 	}
-	if parsed.ThreadID != "" && parsed.ThreadID != thread {
-		s.mu.Lock()
-		s.thread = parsed.ThreadID
-		s.mu.Unlock()
+	if code != 0 {
+		h.err = fmt.Errorf("codex: 退出码 %d", code)
+		return
 	}
 	if len(parsed.Messages) == 0 {
 		h.err = fmt.Errorf("codex: 无 agent_message 输出")
@@ -205,20 +214,17 @@ func (s *session) execer() Execer {
 	return &processExecer{}
 }
 
-// runtimeArgs 运行参数（v1.48 设置面）：模型覆盖与思考强度。评估任务模型
-// 优先级 EvalModel > Model > CLI 默认（评估降档不被主模型覆盖吞掉）；
-// model_reasoning_effort 全任务生效（exec 与 resume 面均接受）。
+// runtimeArgs 运行参数：模型与思考强度共用端口层任务分类。内部评估任务
+// 优先 EvalModel/EvalReasoningEffort，空值回退主配置；exec 与 resume 同口径。
 func (s *session) runtimeArgs(task agent.Task) []string {
 	var args []string
-	model := s.adapter.cfg.Model
-	if task.Kind == agent.KindEvaluateIntent && s.adapter.cfg.EvalModel != "" {
-		model = s.adapter.cfg.EvalModel
-	}
+	model := agent.ModelForTask(task.Kind, s.adapter.cfg.Model, s.adapter.cfg.EvalModel)
 	if model != "" {
 		args = append(args, "-m", model)
 	}
-	if s.adapter.cfg.ReasoningEffort != "" {
-		args = append(args, "-c", "model_reasoning_effort="+s.adapter.cfg.ReasoningEffort)
+	effort := agent.ReasoningEffortForTask(task.Kind, s.adapter.cfg.ReasoningEffort, s.adapter.cfg.EvalReasoningEffort)
+	if effort != "" {
+		args = append(args, "-c", "model_reasoning_effort="+effort)
 	}
 	return args
 }

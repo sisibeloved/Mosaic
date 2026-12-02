@@ -2465,11 +2465,11 @@ export interface paths {
         };
         get?: never;
         /**
-         * 更新运行参数（模型覆盖与思考强度；v1.48）
-         * @description 全量替换语义：空串 = 清除覆盖，回 CLI 自身配置默认（尊重用户在 CLI 侧的
-         *     既有选择）。模型名直接透传 CLI（codex/kimi 为 -m，mcode 为 --model
-         *     provider/model）；思考强度仅 codex 有此面（-c model_reasoning_effort=，
-         *     五档 minimal/low/medium/high/xhigh，实证 2026-09-03）。座位在下次
+         * 更新生成与内部评估运行参数
+         * @description 主模型/主强度为全量替换：空串 = 清除覆盖，回 CLI 默认。评估模型/评估强度
+         *     为兼容可选字段：省略 = 保留原值，显式空串 = 清除；空评估覆盖回退主配置。
+         *     Codex、MiniMax、Claude 分别翻译到原生强度参数；MiniMax 的具体档位由所选
+         *     模型与 CLI 校验。Kimi/ZCode 无通用强度面，非空配置返回 400。座位在下次
          *     resync（≤10s）生效，无须重启。
          */
         put: operations["updateHarnessExecutable"];
@@ -2488,10 +2488,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * 模型候选与思考强度档位（v1.48）
-         * @description kimi 经 CLI 实查（provider list --json——唯一支持动态模型列表的一家，
-         *     实证 2026-09-03）；codex 返回五档思考强度与空模型候选（无官方列表命令，
-         *     自由输入）；mcode 空面。查询失败不阻塞：dynamic 仍为 true，空候选+手输。
+         * 模型候选与统一思考强度能力面
+         * @description kimi 经 CLI 实查模型列表，查询失败不阻塞设置页。Codex/Claude 返回固定强度
+         *     候选；MiniMax 返回可配置但空候选，表示模型动态档位自由输入并由 CLI 校验；
+         *     Kimi/ZCode 不支持通用强度配置。
          */
         get: operations["getHarnessExecutableModels"];
         put?: never;
@@ -3921,12 +3921,14 @@ export interface components {
             /** Format: date-time */
             discovered_at?: string;
             enabled: boolean;
-            /** @description 评估任务专用模型（手编；空 = 与生成同模型） */
+            /** @description 内部评估任务专用模型（空 = 与生成同模型） */
             eval_model?: string;
-            /** @description 模型覆盖（v1.48；空 = CLI 自身配置默认） */
+            /** @description 主模型覆盖（空 = CLI 自身配置默认） */
             model?: string;
-            /** @description 思考强度（v1.48；仅 codex 有此面；空 = CLI 默认） */
+            /** @description 主思考强度（Codex/MiniMax/Claude；空 = CLI 默认） */
             reasoning_effort?: string;
+            /** @description 内部评估任务专用思考强度（空 = 沿用主强度） */
+            eval_reasoning_effort?: string;
         };
         /** @description 独立 Agent 身份（ADR-0017 / 0.5.0；生命周期状态 ADR-0018 / 0.5.1）——跨房间与部署位置的稳定主体；别名为旧 ID 的统一解析点。 */
         IdentityAgent: {
@@ -5648,17 +5650,18 @@ export interface components {
             /** @description 可选内嵌 bundle 路径覆盖（zcode 桌面形态非约定布局时的逃生口；空值按 exe 同级约定布局推断） */
             bundle?: string;
         };
-        /** @description 运行参数更新体（全量替换；空串 = 清除覆盖回 CLI 默认）。 */
+        /** @description 运行参数更新体。主字段全量替换；评估字段省略 = 保留、空串 = 清除。 */
         RuntimeUpdateRequest: {
-            /** @description 模型覆盖（codex/kimi 走 -m；mcode 走 --model provider/model） */
+            /** @description 主模型覆盖（codex/kimi 走 -m；mcode 走 --model provider/model） */
             model: string;
-            /**
-             * @description 思考强度（仅 codex；空 = CLI 默认）
-             * @enum {string}
-             */
-            reasoning_effort: "" | "minimal" | "low" | "medium" | "high" | "xhigh";
+            /** @description 主思考强度（Codex/MiniMax/Claude；空 = CLI 默认；具体合法值由 adapter 校验） */
+            reasoning_effort: string;
+            /** @description 内部评估任务专用模型；省略保留原值，空串清除 */
+            eval_model?: string;
+            /** @description 内部评估任务专用强度；省略保留原值，空串清除 */
+            eval_reasoning_effort?: string;
         };
-        /** @description 模型候选与思考强度档位（设置页下拉数据源）+ 确定量默认值（v1.49）。 */
+        /** @description 模型候选与思考强度能力面（固定下拉或模型动态自由输入）+ 确定量默认值。 */
         RuntimeOptions: {
             models: {
                 /** @description 传给 CLI 的模型名（kimi 为 alias） */
@@ -5667,11 +5670,13 @@ export interface components {
             }[];
             /** @description true = CLI 实查候选（kimi）；false = 无官方列表命令（空候选+自由输入） */
             dynamic: boolean;
-            /** @description 思考强度档位（仅 codex 非空） */
+            /** @description 固定思考强度候选（Codex/Claude）；MiniMax 模型动态档位为空 */
             effort_levels: string[];
+            /** @description 是否支持强度覆盖；true + 空 effort_levels = 自由输入并由 CLI 按模型校验 */
+            effort_configurable: boolean;
             /** @description 不覆盖时的 CLI 默认模型（配置文件值优先；空 = CLI 内置预设未公布） */
             default_model?: string;
-            /** @description 不覆盖时的 CLI 默认思考强度（codex 官方默认 medium） */
+            /** @description 不覆盖时的 CLI 默认思考强度（配置文件值优先） */
             default_effort?: string;
             /**
              * @description 默认值来源——config=CLI 配置文件；builtin=官方文档/出厂回退
@@ -11510,6 +11515,8 @@ export interface operations {
                         status: string;
                         model: string;
                         reasoning_effort: string;
+                        eval_model: string;
+                        eval_reasoning_effort: string;
                     };
                 };
             };
